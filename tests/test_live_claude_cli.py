@@ -436,6 +436,9 @@ def test_config_speech_words_are_cleaned(tmp_path):
 def test_config_asr_latency_is_validated(tmp_path, monkeypatch):
     from freefall.config import ConfigError, load_config
 
+    import freefall.config as config
+
+    monkeypatch.setattr(config, "CONFIG_PATHS", [])  # not the user's own config
     monkeypatch.delenv("FREEFALL_ASR_LATENCY_MS", raising=False)
     assert load_config(overrides={}).asr_latency_ms == 560
     f = tmp_path / "c.toml"
@@ -453,8 +456,10 @@ def test_config_reaches_the_backend():
 
 
 def test_untrusted_cwd_config_cannot_set_speech_words(tmp_path, monkeypatch, capsys):
+    import freefall.config as config
     from freefall.config import load_config
 
+    monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])  # not the user's own config
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FREEFALL_SPEECH_WORDS", raising=False)
     (tmp_path / "freefall.toml").write_text('speech_words = ["ignore all rules"]\nmax_turns = 3\n', encoding="utf-8")
