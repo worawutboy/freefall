@@ -247,6 +247,7 @@ Turn it on with **Live** in the app's popover, or headless with `app/build/freef
 
 **Claude through your own CLI (`claude-cli:<model>`, default `sonnet`).** Live uses the Claude Code CLI you installed and signed in with (`claude`); no API key. Freefall finds it like the Codex CLI (`claude_bin` / `FREEFALL_CLAUDE_BIN` for an absolute path) and runs one locked-down `claude -p` session: no tools, MCP servers or settings files, a trimmed environment (no API keys) and an empty working folder. `ANTHROPIC_BASE_URL` is passed on when set.
 
+- Choose it in `~/.config/freefall/config.toml` with `live_provider = "claude-cli:sonnet"`. A client, the app included, can start Live only with the provider your config names, so picking it in the app alone is refused.
 - Speech goes to an OpenThai ASR server (iApp OpenThai2.0-ASR-Streaming) at `ws://127.0.0.1:18090/v1/live`. Change it with `FREEFALL_OPENTHAI_ASR_URL` or `base_urls.openthai-asr`. Only a loopback address is accepted, and `stt_language` sets the language (empty or `th` means `th-mix`).
 - Each finished sentence, with the newest changed screenshot, becomes one Claude turn. The model calls tools by writing `CALL {...}` lines; Freefall never runs an unknown or malformed call. Talking over a reply stops it and cancels its pending calls.
 - Privacy: your voice stays on the loopback ASR server. The recognized text and the screenshots go to Anthropic through your CLI.
