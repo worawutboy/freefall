@@ -210,5 +210,6 @@ def test_claude_cli_speech_keeps_a_call_waiting_on_a_confirmation():
 
     kept, awaiting = asyncio.run(events_after(True))
     assert "tool_cancel" not in kept and "interrupted" not in kept and awaiting == {"cc_1": "act"}
-    cancelled, awaiting = asyncio.run(events_after(False))
-    assert "tool_cancel" in cancelled and not awaiting
+    # A partial never interrupts, kept or not: the words may be the rest of the sentence.
+    other, awaiting = asyncio.run(events_after(False))
+    assert "tool_cancel" not in other and awaiting == {"cc_1": "act"}

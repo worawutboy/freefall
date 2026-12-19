@@ -133,11 +133,15 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # a higher effort bills more tokens.
         "live_checker",
         "live_effort",
+        # How long a pause ends an utterance (claude-cli Live): a cloned repo
+        # must not make Live act on half a sentence.
+        "asr_end_silence_ms",
     }
 )
 
 
 ASR_LATENCIES_MS = (80, 320, 560, 1120)
+ASR_END_SILENCE_MS = (300, 3000)  # the OpenThai ASR server's range
 LIVE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MAX_SPEECH_WORDS = 200
 MAX_SPEECH_WORD_CHARS = 64
@@ -311,6 +315,8 @@ class Config:
     speech_words: list[str] = field(default_factory=list)
     # claude-cli Live only: OpenThai ASR latency (ms); one of ASR_LATENCIES_MS.
     asr_latency_ms: int = 560
+    # claude-cli Live only: silence (ms) that ends an utterance at the OpenThai ASR; 300..3000.
+    asr_end_silence_ms: int = 700
     # claude-cli Live only: `--effort` of the Claude CLI; one of LIVE_EFFORTS.
     live_effort: str = "high"
     # Decider spec for Live's `check` tool and its AX element chooser. "" = use
@@ -658,6 +664,16 @@ def load_config(
         raise ConfigError(
             f"asr_latency_ms must be one of {', '.join(map(str, ASR_LATENCIES_MS))}, not {cfg.asr_latency_ms!r} "
             "(check FREEFALL_ASR_LATENCY_MS or the config file)"
+        )
+    lo, hi = ASR_END_SILENCE_MS
+    if (
+        isinstance(cfg.asr_end_silence_ms, bool)
+        or not isinstance(cfg.asr_end_silence_ms, int)
+        or not lo <= cfg.asr_end_silence_ms <= hi
+    ):
+        raise ConfigError(
+            f"asr_end_silence_ms must be a whole number from {lo} to {hi}, not {cfg.asr_end_silence_ms!r} "
+            "(check FREEFALL_ASR_END_SILENCE_MS or the config file)"
         )
     effort = str(cfg.live_effort or "").strip().lower()
     if effort not in LIVE_EFFORTS:
