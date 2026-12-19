@@ -462,3 +462,30 @@ def test_untrusted_cwd_config_cannot_set_speech_words(tmp_path, monkeypatch, cap
     assert cfg.speech_words == [] and cfg.max_turns == 3
     assert "ignoring speech_words from ./freefall.toml" in capsys.readouterr().err
     assert load_config(tmp_path / "freefall.toml").speech_words == ["ignore all rules"]
+
+
+@pytest.mark.parametrize("mode", ["on", "off", "relative"])
+def test_asr_dump(tmp_path, monkeypatch, mode):
+    import wave
+
+    out = tmp_path / "dump"
+    if mode != "off":
+        monkeypatch.setenv("FREEFALL_ASR_DUMP_DIR", str(out) if mode == "on" else "dump")
+    else:
+        monkeypatch.delenv("FREEFALL_ASR_DUMP_DIR", raising=False)
+
+    async def go():
+        async with rig(tmp_path, [{"parts": ["ok"]}]) as (b, asr, _):
+            await b.send_audio(b"\x01\x00" * 1600, 16_000)
+            asr.say("final", 1, "สวัสดี")
+            await take(b, lambda e: e.kind == "transcript_in" and e.final)
+
+    asyncio.run(go())
+    if mode != "on":
+        assert not out.exists() and not (tmp_path / "dump").exists()
+        return
+    (wav,) = out.glob("*-1.wav")
+    with wave.open(str(wav)) as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()) == (1, 2, 16_000, 1600)
+    assert "text: สวัสดี" in wav.with_suffix(".txt").read_text(encoding="utf-8")
+    assert oct(wav.stat().st_mode & 0o777) == "0o600" and oct(out.stat().st_mode & 0o777) == "0o700"

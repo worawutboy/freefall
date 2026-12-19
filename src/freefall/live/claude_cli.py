@@ -21,9 +21,12 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import os
 import shutil
 import tempfile
+import time
+import wave
 from collections import deque
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
@@ -45,7 +48,9 @@ from ..providers.chatgpt import (
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
 
+log = logging.getLogger(__name__)
 DEFAULT_ASR_URL = "ws://127.0.0.1:18090/v1/live"
+DUMP_MAX_BYTES = 60 * 16_000 * 2  # debug dump keeps at most the last 60 s
 INSTALL_HINT = (
     "Freefall could not find a trusted Claude CLI. Install Claude Code yourself, run `claude` once to sign in, "
     "or set claude_bin / FREEFALL_CLAUDE_BIN to its absolute path."
@@ -212,6 +217,10 @@ class ClaudeCliLiveBackend:
         # ASR utterance state
         self._utt: int | None = None
         self._heard = ""
+        # Debug: FREEFALL_ASR_DUMP_DIR (absolute path) keeps each utterance's audio + text.
+        d = os.environ.get("FREEFALL_ASR_DUMP_DIR", "")
+        self._dump_dir = d if os.path.isabs(d) else ""
+        self._dump_pcm = bytearray()
         self._barged = False  # this utterance already interrupted Claude
 
     # ------------------------------------------------------------------ connect
@@ -294,7 +303,11 @@ class ClaudeCliLiveBackend:
         if self._ws is None or self._closing:
             return
         try:
-            await self._ws.send(resample_pcm16(pcm, rate, self.audio_rate))
+            sent = resample_pcm16(pcm, rate, self.audio_rate)
+            if self._dump_dir:
+                self._dump_pcm += sent
+                del self._dump_pcm[:-DUMP_MAX_BYTES]
+            await self._ws.send(sent)
         except ConnectionClosed:
             pass  # _read_asr reports it
 
@@ -463,10 +476,34 @@ class ClaudeCliLiveBackend:
             return
         final = str(msg.get("display_text") or text).strip()
         self._utt, self._heard = None, ""
+        if self._dump_dir:
+            self._dump(n, text, final)
         await self.q.put(LiveEvent("transcript_in", text=final, final=True))
         await self.q.put(LiveEvent("activity", active=False))
         if final and not is_filler(final):
             await self._turn(final)
+
+    def _dump(self, n: Any, text: str, display: str) -> None:
+        """Debug only: <dir>/<time>-<n>.wav (what the ASR got) + .txt (what it said). Never raises."""
+        pcm, self._dump_pcm = bytes(self._dump_pcm), bytearray()
+        try:
+            os.makedirs(self._dump_dir, mode=0o700, exist_ok=True)
+            base = os.path.join(self._dump_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{n}")
+            with os.fdopen(os.open(base + ".wav", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                with wave.open(f, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(self.audio_rate)
+                    w.writeframes(pcm)
+            meta = f"text: {text}\ndisplay_text: {display}\nlang: {self.lang}\n"
+            meta += f"latency_ms: {self.latency_ms}\nend_silence_ms: {self.end_silence_ms}\n"
+            with os.fdopen(
+                os.open(base + ".txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8"
+            ) as f:
+                f.write(meta)
+        except Exception as exc:  # noqa: BLE001 - debug aid must not break the audio path
+            self._dump_dir = ""
+            log.warning("ASR dump turned off: %s", type(exc).__name__)
 
     # ------------------------------------------------------------------ readers
     async def _read_cli(self, proc: ProcessTransport) -> None:

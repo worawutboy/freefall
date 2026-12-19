@@ -252,6 +252,7 @@ Turn it on with **Live** in the app's popover, or headless with `app/build/freef
 - `speech_words = ["Freefall", "Safari"]` lists words you often say; the model is told to prefer those spellings when the speech recognition mishears (up to 200 words of 64 characters; not read from `./freefall.toml`).
 - `asr_latency_ms` (80, 320, 560 or 1120; default 560) sets the OpenThai ASR latency: lower answers sooner, higher is more accurate.
 - Each finished sentence, with the newest changed screenshot, becomes one Claude turn. The model calls tools by writing `CALL {...}` lines; Freefall never runs an unknown or malformed call. Talking over a reply stops it and cancels its pending calls.
+- Debug only: set `FREEFALL_ASR_DUMP_DIR` to an absolute folder (the app's brain inherits it; `launchctl setenv`, then reopen the app) and each recognized utterance is saved there as a `.wav` (the 16 kHz audio the ASR received) and a `.txt` (its text and settings). The files hold your voice: delete them after.
 - Privacy: your voice goes only to the OpenThai ASR server at the loopback address you configured (that address may be a tunnel to your own server, so it is not always this Mac). The recognized text and the screenshots go to Anthropic through your CLI. Because the voice never reaches a cloud model, Live with `claude-cli` is allowed while a local speech model or Voice stays on this Mac is on.
 
 Live mode is a preview. Results with real models are still being measured, and the OpenAI Realtime backend has not been run against the live API yet.
