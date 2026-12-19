@@ -129,11 +129,16 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Writes what Live resolved to a file in the data folder; the user's
         # switch stays off whatever a cloned repo says.
         "live_target_memory",
+        # Live check answers go to this decider (screens leave the computer);
+        # a higher effort bills more tokens.
+        "live_checker",
+        "live_effort",
     }
 )
 
 
 ASR_LATENCIES_MS = (80, 320, 560, 1120)
+LIVE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MAX_SPEECH_WORDS = 200
 MAX_SPEECH_WORD_CHARS = 64
 
@@ -306,6 +311,11 @@ class Config:
     speech_words: list[str] = field(default_factory=list)
     # claude-cli Live only: OpenThai ASR latency (ms); one of ASR_LATENCIES_MS.
     asr_latency_ms: int = 560
+    # claude-cli Live only: `--effort` of the Claude CLI; one of LIVE_EFFORTS.
+    live_effort: str = "high"
+    # Decider spec for Live's `check` tool and its AX element chooser. "" = use
+    # `decider`. The safety gate always keeps `decider`.
+    live_checker: str = ""
 
     # Ollama: thinking is off by default so thinking models
     # answer with command lines fast. [ollama] think = true keeps it on for
@@ -649,6 +659,13 @@ def load_config(
             f"asr_latency_ms must be one of {', '.join(map(str, ASR_LATENCIES_MS))}, not {cfg.asr_latency_ms!r} "
             "(check FREEFALL_ASR_LATENCY_MS or the config file)"
         )
+    effort = str(cfg.live_effort or "").strip().lower()
+    if effort not in LIVE_EFFORTS:
+        raise ConfigError(
+            f"live_effort must be one of {', '.join(LIVE_EFFORTS)}, not {cfg.live_effort!r} "
+            "(check FREEFALL_LIVE_EFFORT or the config file)"
+        )
+    cfg.live_effort = effort
     cfg.speech_words = clean_speech_words(cfg.speech_words)
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
