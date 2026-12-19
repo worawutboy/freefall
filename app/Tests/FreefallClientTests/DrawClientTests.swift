@@ -212,6 +212,18 @@ import Testing
         #expect(abs(b.pose.tip.x - 300) < 2)
     }
 
+    @Test func answerCardIsLargeAndFitsTheDisplay() {
+        let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let short = DrawMetrics.answerEstimate("Hi", in: bounds)
+        #expect(short.width == 720)
+        #expect(DrawMetrics.answerEstimate("x", in: CGRect(x: 0, y: 0, width: 800, height: 600)).width == 560)
+        let long = DrawMetrics.answerEstimate(String(repeating: "word ", count: 2000), in: bounds)
+        #expect(long.height == 900 * 0.75)
+        let item = DrawItem(spec: DrawSpec(shape: .answer, text: "Hi"), place: DrawPlacement(rect: .zero, anchor: .zero), start: 0)
+        let r = DrawMetrics.cardRect(for: item, bounds: bounds, pointer: .zero)
+        #expect(abs(r.midX - bounds.midX) < 1 && abs(r.midY - bounds.midY) < 1)
+    }
+
     @Test func drawLayerRendersOffscreen() throws {
         // The same view the panels use, rendered without a window (as the screenshots are).
         let items = [

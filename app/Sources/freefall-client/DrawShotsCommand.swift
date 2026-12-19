@@ -68,6 +68,19 @@ enum DrawShotsCommand {
         "If you do not see **Save as PDF**, update macOS (Settings > General > Software Update) and try again.",
     ].joined(separator: "\\n")
 
+    /// Fits the card without scrolling (the offscreen renderer draws no ScrollView).
+    static let mediumAnswer = [
+        "## Export as PDF",
+        "1. Type in the **Search** field.",
+        "2. Click **Search**.",
+        "3. Open a result.",
+        "4. Press `cmd+p`, then **Save as PDF**.",
+        "The PDF keeps the links.",
+        "```",
+        "cmd+p",
+        "```",
+    ].joined(separator: "\\n")
+
     @MainActor
     static func shots() -> [(String, DrawShots.Scene)] {
         let f = field, s = search, r1 = result1, r2 = result2, snd = send
@@ -93,6 +106,7 @@ enum DrawShotsCommand {
             ("card", .init(items: [item(#"card #5 "Sends to the whole team.\nCheck the recipient first." icon=exclamationmark.triangle.fill color=orange"#,
                                          element: snd)])),
             ("answer-short", .init(items: [item(#"answer "The **Search** button is right of the field. Type a name, then click it.""#)])),
+            ("answer-medium", .init(items: [item("answer \"\(mediumAnswer)\"")])),
             ("answer-long", .init(items: [item("answer #2 \"\(longAnswer)\"", element: s),
                                           item(#"step 1 #1"#, element: f), item(#"step 2 #2"#, element: s)])),
             ("draw-on", .init(items: [item(#"box #2 "Click Search""#, element: s), item(#"arrow #1 "Type here""#, element: f)], time: 0.2)),

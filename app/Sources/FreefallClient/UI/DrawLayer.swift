@@ -11,8 +11,25 @@ enum DrawMetrics {
     static let badge: CGFloat = 26
     static let close: CGFloat = 18
     static let cardWidth: CGFloat = 260
-    static let answerWidth: CGFloat = 380
-    static let answerMaxHeight: CGFloat = 420
+    /// The answer card is a large reading overlay: type sizes and padding live
+    /// here so the view, the estimate and the click test stay in step.
+    static let answerBody: CGFloat = 20
+    static let answerH1: CGFloat = 26
+    static let answerH2: CGFloat = 24
+    static let answerCode: CGFloat = 17
+    static let answerLineSpacing: CGFloat = 4
+    static let answerPad: CGFloat = 22
+    static let answerBlockGap: CGFloat = 10
+    static let answerBadge: CGFloat = 26
+    static let answerHeaderHeight: CGFloat = 40
+    static let answerCodePad: CGFloat = 12
+    static let answerBulletIndent: CGFloat = 18
+    static let answerNumberIndent: CGFloat = answerBadge + 10
+
+    /// The card is 70% of the display wide (720 at most) and up to 75% as tall
+    /// (never under the old 420), so it fits any display.
+    static func answerWidth(in bounds: CGRect) -> CGFloat { min(720, bounds.width * 0.7) }
+    static func answerMaxHeight(in bounds: CGRect) -> CGFloat { max(420, bounds.height * 0.75) }
     /// The Freefall mark (an "F" disc) that starts every label, pill and text,
     /// so no drawn word passes for the system's or another app's. Its width
     /// with the gap after it.
@@ -21,10 +38,16 @@ enum DrawMetrics {
     /// The "Freefall" header line on note and answer cards.
     static let cardHeader: CGFloat = 20
 
-    static func textSize(_ s: String, font: NSFont, width: CGFloat = 1000) -> CGSize {
-        let r = (s as NSString).boundingRect(with: CGSize(width: width, height: 2000),
+    static func textSize(_ s: String, font: NSFont, width: CGFloat = 1000, lineSpacing: CGFloat = 0) -> CGSize {
+        var attrs: [NSAttributedString.Key: Any] = [.font: font]
+        if lineSpacing > 0 {
+            let ps = NSMutableParagraphStyle()
+            ps.lineSpacing = lineSpacing
+            attrs[.paragraphStyle] = ps
+        }
+        let r = (s as NSString).boundingRect(with: CGSize(width: width, height: 20000),
                                              options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                             attributes: [.font: font])
+                                             attributes: attrs)
         return CGSize(width: ceil(r.width), height: ceil(r.height))
     }
 
@@ -69,18 +92,42 @@ enum DrawMetrics {
         return CGSize(width: min(cardWidth + 20, max(120, t.width + extra)), height: t.height + 22 + cardHeader)
     }
 
-    static func answerEstimate(_ text: String) -> CGSize {
-        let t = textSize(text, font: NSFont.systemFont(ofSize: 13), width: answerWidth - 28)
-        return CGSize(width: answerWidth, height: min(answerMaxHeight, t.height + 60 + 8 * CGFloat(text.filter { $0 == "\n" }.count)))
+    /// The card's height, block by block with the fonts the view uses; capped
+    /// at the display's share (longer answers scroll inside the card).
+    static func answerEstimate(_ text: String, in bounds: CGRect) -> CGSize {
+        let width = answerWidth(in: bounds)
+        let inner = width - 2 * answerPad
+        func body(_ t: String, _ size: CGFloat, weight: NSFont.Weight = .regular, w: CGFloat) -> CGFloat {
+            textSize(t, font: .systemFont(ofSize: size, weight: weight), width: w - 4, lineSpacing: answerLineSpacing).height
+        }
+        let heights: [CGFloat] = AnswerBlock.parse(text).map { b in
+            switch b {
+            case .heading(let level, let t): return body(t, level == 1 ? answerH1 : answerH2, weight: .semibold, w: inner) + 2
+            case .paragraph(let t): return body(t, answerBody, w: inner)
+            case .bullet(let t): return body(t, answerBody, w: inner - answerBulletIndent)
+            case .numbered(_, let t): return max(answerBadge, body(t, answerBody, w: inner - answerNumberIndent))
+            case .code(let t):
+                let f = NSFont.monospacedSystemFont(ofSize: answerCode, weight: .regular)
+                return textSize(t, font: f, width: inner - 2 * answerCodePad - 4).height + 2 * answerCodePad
+            case .rule: return 1
+            }
+        }
+        let gaps = answerBlockGap * CGFloat(max(0, heights.count - 1))
+        let content = heights.reduce(0, +) + gaps + 4 + answerPad
+        return CGSize(width: width, height: min(answerMaxHeight(in: bounds), answerHeaderHeight + content))
     }
 
     /// Where a card or the answer sits, in global points.
     static func cardRect(for item: DrawItem, bounds: CGRect, pointer: CGPoint) -> CGRect {
         let text = item.spec.text ?? ""
         if item.spec.shape == .answer {
-            let size = answerEstimate(text)
-            let target: CGRect? = item.spec.nums.isEmpty && item.spec.element == nil ? nil
-                : (item.onElement ? item.place.rect : CGRect(origin: item.place.anchor, size: .zero))
+            let size = answerEstimate(text, in: bounds)
+            guard !(item.spec.nums.isEmpty && item.spec.element == nil) else {
+                // No anchor: centred on the display.
+                return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+                              width: size.width, height: size.height)
+            }
+            let target = item.onElement ? item.place.rect : CGRect(origin: item.place.anchor, size: .zero)
             return OverlayGeometry.placeCard(size: size, near: target, pointer: pointer, in: bounds)
         }
         let size = cardSize(text, icon: item.spec.icon)
@@ -199,6 +246,7 @@ struct DrawLayerContent: View {
                 Group {
                     if item.spec.shape == .answer {
                         AnswerCard(text: item.spec.text ?? "", icon: item.spec.icon, accent: item.color,
+                                   width: r.width, maxHeight: DrawMetrics.answerMaxHeight(in: bounds),
                                    onClose: { onDismiss(item.id) })
                     } else {
                         NoteCard(text: item.spec.text ?? "", icon: item.spec.icon, accent: item.color)
@@ -382,12 +430,12 @@ struct CardButton: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: symbol).font(.system(size: 10, weight: .bold))
-            if let title { Text(title).font(Theme.Typography.caption) }
+            Image(systemName: symbol).font(.system(size: 12, weight: .bold))
+            if let title { Text(title).font(.system(size: 13, weight: .medium)) }
         }
         .foregroundStyle(Theme.Palette.ink2)
-        .padding(.horizontal, title == nil ? 6 : 8)
-        .frame(height: 22)
+        .padding(.horizontal, title == nil ? 9 : 11)
+        .frame(height: 28)
         .background(Capsule().fill(Theme.Palette.ink.opacity(hover ? 0.12 : 0.06)))
         .contentShape(Capsule())
         .onHover { hover = $0 }
@@ -433,14 +481,16 @@ struct AnswerCard: View {
     let text: String
     let icon: String?
     let accent: Color
+    var width: CGFloat = 720
+    var maxHeight: CGFloat = 420
     var onClose: () -> Void = {}
     @ViewState private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: icon ?? "text.bubble.fill").foregroundStyle(accent).font(.system(size: 12, weight: .semibold))
-                Text("Freefall").font(Theme.Typography.caption).foregroundStyle(Theme.Palette.ink2)
+                Image(systemName: icon ?? "text.bubble.fill").foregroundStyle(accent).font(.system(size: 14, weight: .semibold))
+                Text("Freefall").font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.Palette.ink2)
                 Spacer()
                 // Plain SwiftUI taps (no AppKit buttons): the same in the panel and in offscreen renders.
                 CardButton(title: copied ? "Copied" : "Copy", symbol: copied ? "checkmark" : "doc.on.doc", help: "Copy the answer") {
@@ -450,16 +500,17 @@ struct AnswerCard: View {
                 }
                 CardButton(title: nil, symbol: "xmark", help: "Dismiss the answer (Esc)", action: onClose)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
+            .padding(.horizontal, DrawMetrics.answerPad)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
+            .frame(height: DrawMetrics.answerHeaderHeight, alignment: .bottom)
             ViewThatFits(in: .vertical) {
                 blocks
                 ScrollView(.vertical) { blocks }
             }
-            .frame(maxHeight: DrawMetrics.answerMaxHeight - 40)
+            .frame(maxHeight: maxHeight - DrawMetrics.answerHeaderHeight)
         }
-        .frame(width: DrawMetrics.answerWidth, alignment: .leading)
+        .frame(width: width, alignment: .leading)
         .floatingSurface(RoundedRectangle(cornerRadius: Theme.Radius.bubble, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture(perform: onClose)
@@ -470,12 +521,12 @@ struct AnswerCard: View {
     }
 
     var blocks: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: DrawMetrics.answerBlockGap) {
             ForEach(Array(AnswerBlock.parse(text).enumerated()), id: \.offset) { _, b in block(b) }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, DrawMetrics.answerPad)
         .padding(.top, 4)
-        .padding(.bottom, 14)
+        .padding(.bottom, DrawMetrics.answerPad)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -495,26 +546,28 @@ struct AnswerCard: View {
     @ViewBuilder func block(_ b: AnswerBlock) -> some View {
         switch b {
         case .heading(let level, let t):
-            inline(t).font(.system(size: level == 1 ? 15 : 13.5, weight: .semibold)).foregroundStyle(Theme.Palette.ink)
+            inline(t).font(.system(size: level == 1 ? DrawMetrics.answerH1 : DrawMetrics.answerH2, weight: .semibold))
+                .lineSpacing(DrawMetrics.answerLineSpacing).foregroundStyle(Theme.Palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 2)
         case .paragraph(let t):
-            inline(t).font(.system(size: 13)).foregroundStyle(Theme.Palette.ink).fixedSize(horizontal: false, vertical: true)
+            inline(t).font(.system(size: DrawMetrics.answerBody)).lineSpacing(DrawMetrics.answerLineSpacing).foregroundStyle(Theme.Palette.ink).fixedSize(horizontal: false, vertical: true)
         case .bullet(let t):
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Circle().fill(accent).frame(width: 5, height: 5).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-                inline(t).font(.system(size: 13)).foregroundStyle(Theme.Palette.ink).fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Circle().fill(accent).frame(width: 8, height: 8).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 }
+                inline(t).font(.system(size: DrawMetrics.answerBody)).lineSpacing(DrawMetrics.answerLineSpacing).foregroundStyle(Theme.Palette.ink).fixedSize(horizontal: false, vertical: true)
             }
         case .numbered(let n, let t):
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text("\(n)").font(.system(size: 11, weight: .bold, design: .rounded)).foregroundStyle(.white)
-                    .frame(width: 18, height: 18).background(Circle().fill(accent))
-                inline(t).font(.system(size: 13)).foregroundStyle(Theme.Palette.ink).fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("\(n)").font(.system(size: 14, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                    .frame(width: DrawMetrics.answerBadge, height: DrawMetrics.answerBadge).background(Circle().fill(accent))
+                inline(t).font(.system(size: DrawMetrics.answerBody)).lineSpacing(DrawMetrics.answerLineSpacing).foregroundStyle(Theme.Palette.ink).fixedSize(horizontal: false, vertical: true)
             }
         case .code(let t):
-            Text(t).font(Theme.Typography.mono).foregroundStyle(Theme.Palette.ink)
+            Text(t).font(.system(size: DrawMetrics.answerCode, design: .monospaced)).foregroundStyle(Theme.Palette.ink)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.Palette.surfaceSunken))
+                .padding(DrawMetrics.answerCodePad)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.Palette.surfaceSunken))
         case .rule:
             Divider()
         }
