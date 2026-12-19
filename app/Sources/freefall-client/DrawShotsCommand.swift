@@ -68,7 +68,7 @@ enum DrawShotsCommand {
         "If you do not see **Save as PDF**, update macOS (Settings > General > Software Update) and try again.",
     ].joined(separator: "\\n")
 
-    /// Fits the card without scrolling (the offscreen renderer draws no ScrollView).
+    /// Fits the card without scrolling.
     static let mediumAnswer = [
         "## Export as PDF",
         "1. Type in the **Search** field.",

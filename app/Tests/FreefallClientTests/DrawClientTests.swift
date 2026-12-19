@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 @testable import FreefallClient
 @testable import FreefallCore
@@ -234,5 +236,37 @@ import Testing
         let view = DrawLayerContent(items: items, time: 2, bounds: CGRect(x: 0, y: 0, width: 600, height: 400), reduceMotion: true)
         let image = DrawShots.render(view, size: CGSize(width: 600, height: 400), scale: 1)
         #expect(image != nil && image!.width == 600)
+    }
+
+    /// Dark text pixels in the card body (below the header), drawn by a real
+    /// NSHostingView, so a ScrollView is drawn as the app draws it.
+    func bodyInk(_ text: String, size: CGSize) -> Int {
+        let card = AnswerCard(text: text, icon: nil, accent: .orange, width: size.width, maxHeight: size.height)
+            .fixedSize(horizontal: false, vertical: true)
+            .environment(\.colorScheme, .light)
+        let host = NSHostingView(rootView: card)
+        host.frame = CGRect(origin: .zero, size: size)
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return -1 }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        // Raw bytes: NSBitmapImageRep.colorAt is far too slow for a whole card.
+        guard let px = rep.bitmapData, rep.bitsPerPixel >= 24 else { return -1 }
+        let bpp = rep.bitsPerPixel / 8
+        var ink = 0
+        for y in Int(DrawMetrics.answerHeaderHeight + 6)..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide {
+                let o = y * rep.bytesPerRow + x * bpp
+                if px[o + 3] > 128, Int(px[o]) + Int(px[o + 1]) + Int(px[o + 2]) < 3 * 90 { ink += 1 }
+            }
+        }
+        return ink
+    }
+
+    @Test func longAnswerCardShowsItsTextInAHostedView() {
+        let size = CGSize(width: 672, height: 450)
+        let long = (1...40).map { "Line \($0) of a long answer that needs scrolling inside the card." }.joined(separator: "\n\n")
+        #expect(DrawMetrics.answerEstimate(long, in: CGRect(x: 0, y: 0, width: 960, height: 600)).height == 450)
+        let ink = bodyInk(long, size: size)
+        #expect(ink > 20 * bodyInk("One short line.", size: size))  // measured about 75000 vs 1500
     }
 }

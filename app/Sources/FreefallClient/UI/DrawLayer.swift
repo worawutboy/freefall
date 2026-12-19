@@ -475,6 +475,16 @@ struct NoteCard: View {
     }
 }
 
+private struct StillRenderKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// Set by the screenshot tool only: ImageRenderer draws no ScrollView
+    /// content, so a long answer is clipped to the card instead of scrolling.
+    var stillRender: Bool {
+        get { self[StillRenderKey.self] }
+        set { self[StillRenderKey.self] = newValue }
+    }
+}
+
 /// The written answer: headings, steps, lists and code; scrolls when long;
 /// Copy and close at the top. A click on the card dismisses it.
 struct AnswerCard: View {
@@ -485,6 +495,7 @@ struct AnswerCard: View {
     var maxHeight: CGFloat = 420
     var onClose: () -> Void = {}
     @ViewState private var copied = false
+    @Environment(\.stillRender) private var stillRender
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -504,9 +515,15 @@ struct AnswerCard: View {
             .padding(.top, 14)
             .padding(.bottom, 6)
             .frame(height: DrawMetrics.answerHeaderHeight, alignment: .bottom)
-            ViewThatFits(in: .vertical) {
-                blocks
-                ScrollView(.vertical) { blocks }
+            Group {
+                if stillRender {
+                    blocks.frame(maxHeight: maxHeight - DrawMetrics.answerHeaderHeight, alignment: .top).clipped()
+                } else {
+                    ViewThatFits(in: .vertical) {
+                        blocks
+                        ScrollView(.vertical) { blocks }
+                    }
+                }
             }
             .frame(maxHeight: maxHeight - DrawMetrics.answerHeaderHeight)
         }

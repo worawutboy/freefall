@@ -115,6 +115,7 @@ public enum DrawShots {
             }
         }
         .environment(\.colorScheme, s.dark ? .dark : .light)
+        .environment(\.stillRender, true)
         return render(view.frame(width: bounds.width, height: bounds.height), size: size, scale: scale)
     }
 
