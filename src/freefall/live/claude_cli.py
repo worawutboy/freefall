@@ -1,8 +1,8 @@
 """Claude Code CLI as the Live brain, OpenThai ASR as its ears (`claude-cli:<model>`).
 
 The microphone goes to an OpenThai ASR server (iApp OpenThai2.0-ASR-Streaming)
-on a loopback WebSocket only: audio never leaves this Mac and never reaches
-Claude. Each finished utterance, with the newest screen frame, becomes one turn
+at a loopback WebSocket address only (which may be a tunnel to the user's own
+server): the audio never reaches Claude or any cloud model. Each finished utterance, with the newest screen frame, becomes one turn
 of a persistent `claude -p` session in stream-json mode, run through the
 user's own signed-in Claude CLI (no API key, no SDK).
 

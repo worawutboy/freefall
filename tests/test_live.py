@@ -1407,3 +1407,23 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+def test_local_voice_refuses_a_cloud_live_model_but_not_claude_cli(monkeypatch):
+    # claude-cli sends the voice only to the user's own ASR server, so a local
+    # speech model does not rule it out; a cloud Live model still is refused.
+    monkeypatch.setattr("freefall.live.make_backend", lambda *a, **k: FakeLiveBackend())
+
+    async def run(live_provider):
+        s, _ = local_session()
+        s.cfg.stt, s.cfg.live_provider = "whisper-local", live_provider
+        s.emit = AsyncMock()
+        try:
+            await s.live_start()
+            return s.live is not None
+        finally:
+            await s.live_stop()
+
+    assert asyncio.run(run("claude-cli:sonnet"))
+    with pytest.raises(ValueError, match="live mode is off"):
+        asyncio.run(run("gemini-live:gemini-live-1"))

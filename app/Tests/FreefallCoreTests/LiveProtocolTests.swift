@@ -59,6 +59,17 @@ import Testing
         #expect(Disclosure.recipients(provider: "Demo", liveProvider: "claude-cli:sonnet", openAIKey: false).contains("Anthropic"))
     }
 
+    @Test func onlyClaudeCliKeepsTheVoiceOffTheCloud() {
+        #expect(LiveProviders.keepsVoiceOffCloud("claude-cli:sonnet"))
+        #expect(LiveProviders.keepsVoiceOffCloud("Claude-CLI:"))
+        #expect(!LiveProviders.keepsVoiceOffCloud("gemini-live:gemini-live-1"))
+        #expect(!LiveProviders.keepsVoiceOffCloud("openai-realtime:gpt-realtime"))
+        #expect(!LiveProviders.keepsVoiceOffCloud(""))
+        // A local speech model drops the cloud Live company from the disclosure, but never Anthropic for claude-cli.
+        #expect(Disclosure.recipients(provider: "Demo", liveProvider: "claude-cli:sonnet", openAIKey: false, voiceLocal: true).contains("Anthropic"))
+        #expect(!Disclosure.recipients(provider: "Demo", liveProvider: "gemini-live:gemini-live-1", openAIKey: false, voiceLocal: true).contains("Google"))
+    }
+
     @Test func readsTheSpeechModelTool() {
         let s = LocalSpeechModel.status(line: "whisper:turbo missing")
         #expect(s?.id == "whisper:turbo" && s?.state == .missing)

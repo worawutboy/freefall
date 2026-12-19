@@ -113,7 +113,8 @@ public enum Disclosure {
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
         add(plannerName(provider: provider, model: model))
         if BrainLaunch.provider(named: provider).vendor == "ollama" { add(localServer(baseURL: localBaseURL)) }
-        if !voiceLocal, let live = liveProvider, let vendor = live.split(separator: ":").first {
+        if let live = liveProvider, !voiceLocal || LiveProviders.keepsVoiceOffCloud(live),
+           let vendor = live.split(separator: ":").first {
             add(company(vendor: String(vendor)))
         }
         add(deciderCompany(decider))

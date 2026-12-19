@@ -143,6 +143,15 @@ public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "claude-cli"]
 
+    /// Live providers that never stream the mic to a cloud model, so a local speech
+    /// model does not rule them out: `claude-cli` sends the voice only to the
+    /// OpenThai ASR server at the loopback address the user set (possibly a tunnel
+    /// to their own server, so not always this Mac). Keep in step with
+    /// `VOICE_OFF_CLOUD` in src/freefall/live/__init__.py (the app never offers `fake`).
+    public static func keepsVoiceOffCloud(_ spec: String) -> Bool {
+        spec.split(separator: ":").first.map { $0.lowercased() == "claude-cli" } ?? false
+    }
+
     /// `spec` when the app may use it, else the default.
     public static func forApp(_ spec: String?) -> String {
         guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init),

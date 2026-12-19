@@ -250,7 +250,7 @@ Turn it on with **Live** in the app's popover, or headless with `app/build/freef
 - Choose it in `~/.config/freefall/config.toml` with `live_provider = "claude-cli:sonnet"`. A client, the app included, can start Live only with the provider your config names, so picking it in the app alone is refused.
 - Speech goes to an OpenThai ASR server (iApp OpenThai2.0-ASR-Streaming) at `ws://127.0.0.1:18090/v1/live`. Change it with `FREEFALL_OPENTHAI_ASR_URL` or `base_urls.openthai-asr`. Only a loopback address is accepted, and `stt_language` sets the language (empty or `th` means `th-mix`).
 - Each finished sentence, with the newest changed screenshot, becomes one Claude turn. The model calls tools by writing `CALL {...}` lines; Freefall never runs an unknown or malformed call. Talking over a reply stops it and cancels its pending calls.
-- Privacy: your voice stays on the loopback ASR server. The recognized text and the screenshots go to Anthropic through your CLI.
+- Privacy: your voice goes only to the OpenThai ASR server at the loopback address you configured (that address may be a tunnel to your own server, so it is not always this Mac). The recognized text and the screenshots go to Anthropic through your CLI. Because the voice never reaches a cloud model, Live with `claude-cli` is allowed while a local speech model or Voice stays on this Mac is on.
 
 Live mode is a preview. Results with real models are still being measured, and the OpenAI Realtime backend has not been run against the live API yet.
 

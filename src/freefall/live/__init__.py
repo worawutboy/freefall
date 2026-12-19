@@ -24,6 +24,7 @@ __all__ = [
     "Resolver",
     "match_ax",
     "make_backend",
+    "live_keeps_voice_off_cloud",
     "fallbacks",
     "DEFAULT_LIVE",
 ]
@@ -42,6 +43,18 @@ LIVE_VENDORS = {
     "claude-cli": "claude_cli",
     "fake": "fake",
 }
+
+
+# Live providers that never stream the mic to a cloud model: "fake" has no
+# voice at all, and claude-cli sends the voice only to the OpenThai ASR server at
+# the loopback address the user configured (that may be a tunnel to their own
+# server, so it is not "on this Mac"). Their text and screenshots still go to
+# the model company.
+VOICE_OFF_CLOUD = frozenset({"fake", "claude-cli"})
+
+
+def live_keeps_voice_off_cloud(spec: str | None) -> bool:
+    return split_spec(spec or DEFAULT_LIVE)[0] in VOICE_OFF_CLOUD
 
 
 def make_backend(spec: str | None, config, **kw) -> LiveBackend:
