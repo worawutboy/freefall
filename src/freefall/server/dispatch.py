@@ -418,9 +418,19 @@ class SessionBrain(Brain):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # {(x, y): element} Live found through ax.query for the lines it is
+        # about to run (Session.live_act).
+        self.found_at: dict[tuple[int, int], dict] = {}
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+
+    def _hit(self, x, y):
+        """The table's element under the point; else the element Live found
+        at exactly that point: with no table (Drive without a target app)
+        a click on Safari's address bar named nothing, so the brain could
+        not plan focus on it."""
+        return super()._hit(x, y) or self.found_at.get((x, y))
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when

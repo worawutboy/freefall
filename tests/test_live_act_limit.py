@@ -84,7 +84,7 @@ def test_redelivered_oversized_call_never_runs_a_prefix():
         assert turns == []
         corrected = await agent.tool_act(["press tab"])
         assert corrected["ok"]
-        act.assert_awaited_once_with(["press tab"])
+        act.assert_awaited_once_with(["press tab"], at={})
 
     asyncio.run(run())
 
@@ -93,7 +93,7 @@ def test_waiting_for_a_reply_does_not_extend_the_checked_batch():
     agent, act, _turns, _resolve = recording_agent()
     lines = ["press tab"] * ACT_LINE_LIMIT
 
-    async def acknowledge(_):
+    async def acknowledge(_, at=None):
         lines.append("press right")
         return ["press tab (ok)"]
 

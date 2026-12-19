@@ -271,6 +271,9 @@ class LiveAgent:
         self.backend = backend
         self.resolver = resolver
         self.decider = decider
+        # {(x, y): element} for the points of the line just resolved that
+        # ax.query found right then (@"target"), for the safety gate.
+        self.found_now: dict[tuple[int, int], dict] = {}
         self.crop_below = crop_below
         self.keepalive_s = keepalive_s
         # Frame pacing (LiveKit-style): the backend's max fps while the user
@@ -642,6 +645,10 @@ class LiveAgent:
                     if f is None:
                         return None, f"could not find {desc!r} on screen"
                     self._ref(f)
+                    if f.element:
+                        # Only a target found just now: an older @tN ref
+                        # may name what is no longer at its point.
+                        self.found_now[(f.x, f.y)] = f.element
                 else:
                     f = self.refs.get(m.group(3))
                     if f is None:
@@ -697,10 +704,11 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 for line in batch:
+                    self.found_now = {}
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
-                    out = await self.s.live_act([resolved])
+                    out = await self.s.live_act([resolved], at=self.found_now)
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()

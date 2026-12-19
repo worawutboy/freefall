@@ -300,6 +300,8 @@ class Session:
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
         self.focus_moved_serial = 0
+        # The brain of the Live act batch holding the turn (live_turn).
+        self.live_brain = None
         self.held = set()
         # Text typed since the last Return, for the whole session: every task,
         # MCP act and Live act gets a fresh gate, and a command typed in one
@@ -1590,18 +1592,32 @@ class Session:
             yield False
             return
         self.acting, self.acting_owner = True, owner
+        self.live_brain = None
         try:
             yield True
         finally:
             self.acting, self.acting_owner = False, None
+            self.live_brain = None
 
-    async def live_act(self, lines):
+    async def live_act(self, lines, at=None):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 
         Takes the one acting turn before the first await. Otherwise a typed
         task, an instant command, or `task` delegate can start while this
         click is in flight: both share `cmd_id`, the first acknowledgement is
         dropped, and the model retries an action that already ran.
+
+        Every call inside one turn runs on the same brain, as the lines of a
+        planner turn do: Live sends a batch one line at a time, and the focus
+        a click on a text field planned must still be known at the `press
+        enter` after it. A brain per line forgot it, and the client's focus
+        report cannot count that soon (FOCUS_REPORT_LAG_S), so that Return
+        always asked "the focused element is unknown", even in a browser's
+        address bar.
+
+        `at`: {(x, y): element} for points these lines click that Live found
+        through ax.query just now; the gate reads that element as what the
+        click lands on when the element table names nothing there.
         """
         with self.live_turn() as held:
             if not held:
@@ -1613,8 +1629,11 @@ class Session:
                 # The last frame may be stale: nothing acts on it.
                 return [self.held_message()]
             await self.fresh()
+            b = self.live_brain = self.live_brain or self.brain()
+            b.found_at = dict(at or {})
+            ran = len(b.confirmed)
             try:
-                return await self.brain().raw(lines)
+                return (await b.raw(lines))[ran:]  # only these lines' results
             finally:
                 await self.label("Listening")
 

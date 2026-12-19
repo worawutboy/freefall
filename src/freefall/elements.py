@@ -142,6 +142,24 @@ class ElementTable:
         return "; ".join(parts)
 
 
+def gate_element(e: Any) -> dict | None:
+    """An `ax.query` element cleaned as parse_table cleans a table element
+    (role, names, enabled, layer), without its rect: what the safety gate
+    reads about the element a Live click landed on. None without a role."""
+    role = _clean_text(e.get("role")) if isinstance(e, dict) else None
+    if role is None:
+        return None
+    el: dict[str, Any] = {"role": role[:64]}
+    for k in TEXT_KEYS:
+        if v := _clean_text(e.get(k)):
+            el[k] = v
+    if e.get("enabled") is False:
+        el["enabled"] = False
+    if e.get("layer") in LAYERS:
+        el["layer"] = e["layer"]
+    return el
+
+
 def parse_table(data: dict) -> ElementTable:
     """Validate an `ax.elements` payload. Raises ValueError when malformed.
 

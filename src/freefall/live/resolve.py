@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Callable
 
 from ..capture.ring import FrameRing
 from ..commands import POINTER, Command, parse_line
-from ..elements import ElementStore, ElementTable
+from ..elements import ElementStore, ElementTable, gate_element
 from ..providers.base import Message
 from ..types import Frame
 
@@ -118,6 +118,9 @@ class Found:
     ms: float
     score: float = 1.0
     role: str = ""
+    # The ax.query element it was found as, cleaned for the safety gate;
+    # None for a grounder's point, which names no element.
+    element: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -284,6 +287,7 @@ class Resolver:
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
+            gate_element(c),
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:
