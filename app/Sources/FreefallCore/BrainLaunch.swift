@@ -55,6 +55,8 @@ public enum BrainLaunch {
                  defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
                  defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
+        Provider(name: "Claude plan", vendor: "claude-cli", keyAccount: nil,
+                 defaultModel: "sonnet", keyHint: "Uses your own Claude Code CLI (sign in with claude), no API key"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]

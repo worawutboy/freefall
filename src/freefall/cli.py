@@ -852,6 +852,11 @@ def cmd_doctor(args) -> int:
     up = _local_up(local)
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
+    if split_spec(cfg.provider)[0] == "claude-cli":
+        from .live.claude_cli import find_claude
+
+        if find_claude(cfg):
+            up.add("claude-cli")  # the selected Claude CLI planner needs no key
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
     if has_app:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
