@@ -19,21 +19,21 @@ from freefall.providers.base import ProviderError
 from freefall.types import Frame
 
 FAKE_CLAUDE = """#!{python}
-import json, sys, time
+import json, os, sys, time
 replies = json.load(open({replies!r}))
 log = open({log!r}, "a")
+open({log!r} + ".pids", "a").write(str(os.getpid()) + "\\n")
 def out(m):
     sys.stdout.write(json.dumps(m) + "\\n"); sys.stdout.flush()
-i = 0
 while line := sys.stdin.readline():
-    log.write(line); log.flush()
     msg = json.loads(line)
+    i = sum(1 for x in open({log!r}) if json.loads(x)["type"] == "user")  # replies span restarts
+    log.write(line); log.flush()
     if msg.get("type") == "control_request":
         out({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg["request_id"]}}}})
     if msg.get("type") != "user":
         continue
     r = replies[i] if i < len(replies) else {{"parts": [""]}}
-    i += 1
     if r.get("crash"):
         sys.exit(1)
     for part in r["parts"]:
@@ -43,7 +43,7 @@ while line := sys.stdin.readline():
         for k in range(0, len(part), 5):
             delta = {{"type": "text_delta", "text": part[k:k + 5]}}
             out({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": delta}}}})
-    usage = {{"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 3}}
+    usage = {{"input_tokens": r.get("tokens", 10), "cache_read_input_tokens": 5, "output_tokens": 3}}
     out({{"type": "result", "subtype": "success", "is_error": False, "result": "", "usage": usage}})
 """
 
@@ -102,12 +102,12 @@ class FakeASR:
 
 
 @asynccontextmanager
-async def rig(tmp_path, replies):
+async def rig(tmp_path, replies, **kw):
     exe, log = fake_claude(tmp_path, replies)
     asr = FakeASR()
     async with serve(asr.handler, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
-        b = ClaudeCliLiveBackend("sonnet", claude=exe, asr=f"ws://127.0.0.1:{port}/v1/live")
+        b = ClaudeCliLiveBackend("sonnet", claude=exe, asr=f"ws://127.0.0.1:{port}/v1/live", **kw)
         await b.connect("You are Freefall Live.", TOOLS)
         try:
             yield b, asr, log
@@ -290,3 +290,76 @@ def test_finds_trusted_claude_and_trims_env(tmp_path):
     b = make_backend("claude-cli:", Config(claude_bin=exe))
     assert isinstance(b, ClaudeCliLiveBackend) and b.name == "claude-cli:sonnet" and b.claude == exe
     assert b.audio_rate == 16_000 and b.max_fps == 1.0 and not b.prefers_crops
+
+
+def pids(log):
+    return set((log.parent / (log.name + ".pids")).read_text().split())
+
+
+def test_filler_never_interrupts_a_running_call(tmp_path):
+    async def run():
+        async with rig(tmp_path, [{"parts": [ACT]}, {"parts": ["เสร็จ"]}]) as (b, asr, log):
+            asr.say("final", 1, "เปิดแท็บ")
+            await take(b, lambda e: e.kind == "tool_call")
+            asr.say("partial", 2, "อืม")
+            asr.say("final", 2, "อืม")
+            evs = await take(b, lambda e: e.kind == "activity" and not e.active)
+            assert not {"interrupted", "tool_cancel"} & {e.kind for e in evs}
+            assert not sent(log, "control_request") and len(sent(log)) == 1
+            await b.send_tool_result("cc_1", "act", {"ok": True})
+            evs = await take(b, lambda e: e.kind == "turn_complete")
+            assert '"call_id": "cc_1"' in text_of(sent(log)[1])
+
+    asyncio.run(run())
+
+
+def test_real_word_after_a_filler_barges_in_once(tmp_path):
+    async def run():
+        async with rig(tmp_path, [{"parts": [ACT]}, {"parts": ["โอเค"]}]) as (b, asr, log):
+            asr.say("final", 1, "เปิดแท็บ")
+            await take(b, lambda e: e.kind == "tool_call")
+            for text in ("อืม", "อืม หยุด", "อืม หยุดก่อน"):
+                asr.say("partial", 2, text)
+            asr.say("final", 2, "อืม หยุดก่อน")
+            evs = await take(b, lambda e: e.kind == "turn_complete")
+            kinds = [e.kind for e in evs]
+            assert kinds.count("interrupted") == 1 and kinds.count("tool_cancel") == 1
+
+    asyncio.run(run())
+
+
+def test_big_usage_restarts_the_session_with_history_and_one_image(tmp_path):
+    replies = [{"parts": ["a"], "tokens": 500}, {"parts": ["b"]}]
+
+    async def run():
+        async with rig(tmp_path, replies, max_context_tokens=100) as (b, asr, log):
+            await b.send_frame(frame())
+            asr.say("final", 1, "หนึ่ง")
+            evs = await take(b, lambda e: e.kind == "turn_complete")
+            asr.say("final", 2, "สอง")
+            evs += await take(b, lambda e: e.kind == "turn_complete")
+            assert len(pids(log)) == 2
+            assert not {"closed", "error"} & {e.kind for e in evs}
+            first, second = sent(log)
+            assert "Earlier in this session" not in text_of(first)
+            assert [c["type"] for c in second["message"]["content"]] == ["image", "text"]
+            assert text_of(second) == "Earlier in this session:\nUser: หนึ่ง\nAssistant: a\n\nสอง"
+            await b.send_frame(frame())  # a new frame is the one image, not a second re-send
+            asr.say("final", 3, "สาม")
+            await take(b, lambda e: e.kind == "turn_complete")
+            third = sent(log)[2]
+            assert [c["type"] for c in third["message"]["content"]].count("image") == 1
+            assert len(pids(log)) == 2  # second session's usage was small
+
+    asyncio.run(run())
+
+
+def test_small_usage_keeps_the_same_session(tmp_path):
+    async def run():
+        async with rig(tmp_path, [{"parts": ["a"]}, {"parts": ["b"]}], max_context_tokens=100) as (b, asr, log):
+            for n in (1, 2):
+                asr.say("final", n, "คำ")
+                await take(b, lambda e: e.kind == "turn_complete")
+            assert len(pids(log)) == 1 and len(sent(log)) == 2
+
+    asyncio.run(run())

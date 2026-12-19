@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import tempfile
+from collections import deque
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
 from urllib.parse import urlsplit
@@ -157,7 +158,9 @@ class ClaudeCliLiveBackend:
         lang: str = "th-mix",
         end_silence_ms: int = 700,
         base_url: str = "",
+        max_context_tokens: int = 60_000,
     ):
+        self.max_context_tokens = max_context_tokens
         self.model = model or "sonnet"
         self.name = f"claude-cli:{self.model}"
         self.claude = claude
@@ -174,6 +177,7 @@ class ClaudeCliLiveBackend:
         self._tasks: list[asyncio.Task] = []
         self._closing = False
         self._frame: Frame | None = None
+        self._last_frame: Frame | None = None  # last image the session saw
         self._n = 0  # call ids cc_<n>
         # One Claude turn at a time.
         self._busy = False
@@ -184,9 +188,16 @@ class ClaudeCliLiveBackend:
         self._awaiting: dict[str, str] = {}  # call_id -> name, waiting for send_tool_result
         self._results: list[dict] = []  # sent with the next turn
         self._queued: str | None = None  # newest utterance waiting for the turn to end
+        # Session restart: the CLI keeps every turn (and image) in its history.
+        self._prompt = ""
+        self._hist: deque[str] = deque(maxlen=6)  # short texts carried into a new session
+        self._restart = False  # over max_context_tokens: restart at the next idle point
+        self._restarting = False
+        self._fresh = False  # the next turn is the first of a new session
         # ASR utterance state
         self._utt: int | None = None
         self._heard = ""
+        self._barged = False  # this utterance already interrupted Claude
 
     # ------------------------------------------------------------------ connect
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
@@ -208,6 +219,16 @@ class ClaudeCliLiveBackend:
             await self._close_ws()
             raise ProviderError(f"OpenThai ASR refused the session: {detail}")
         self._tmp = tempfile.mkdtemp(prefix="freefall-claude-")
+        self._prompt = tool_prompt(system, tools)
+        try:
+            self._proc = await self._start_cli()
+        except ProviderError:
+            await self.close()
+            raise ProviderError("could not start the Claude CLI") from None
+        self._tasks = [asyncio.create_task(self._read_cli(self._proc)), asyncio.create_task(self._read_asr())]
+
+    async def _start_cli(self) -> ProcessTransport:
+        assert self.claude
         argv = [
             self.claude,
             "-p",
@@ -226,15 +247,30 @@ class ClaudeCliLiveBackend:
             "--model",
             self.model,
             "--system-prompt",
-            tool_prompt(system, tools),
+            self._prompt,
         ]
-        self._proc = ProcessTransport(argv, cwd=self._tmp, env=claude_env(self.claude, self.base_url))
+        proc = ProcessTransport(argv, cwd=self._tmp, env=claude_env(self.claude, self.base_url))
+        await proc.start()
+        return proc
+
+    async def _restart_cli(self) -> None:
+        """Swap in a fresh CLI session. A planned restart emits no `closed` and no `error`."""
+        self._restart = False
+        if self._closing:
+            return
+        self._restarting = True
         try:
-            await self._proc.start()
+            proc = await self._start_cli()
         except ProviderError:
-            await self.close()
-            raise ProviderError("could not start the Claude CLI") from None
-        self._tasks = [asyncio.create_task(self._read_cli()), asyncio.create_task(self._read_asr())]
+            await self._fail("could not restart the Claude CLI")
+            return
+        finally:
+            self._restarting = False
+        old, self._proc = self._proc, proc
+        self._fresh = True
+        self._tasks = [t for t in self._tasks if not t.done()] + [asyncio.create_task(self._read_cli(proc))]
+        if old is not None:
+            await old.close()
 
     # ------------------------------------------------------------------ inputs
     async def send_audio(self, pcm: bytes, rate: int) -> None:
@@ -261,13 +297,13 @@ class ClaudeCliLiveBackend:
     # ------------------------------------------------------------------ turns
     async def _turn(self, text: str) -> None:
         """Start a Claude turn with `text`, or queue it (newest wins) while one runs."""
-        if self._busy or self._awaiting:
+        if self._busy or self._awaiting or self._restarting:
             self._queued = text
             return
         await self._send_turn(text)
 
     async def _next(self) -> None:
-        if self._busy or self._awaiting:
+        if self._busy or self._awaiting or self._restarting:
             return
         if self._queued is not None:
             text, self._queued = self._queued, None
@@ -276,7 +312,15 @@ class ClaudeCliLiveBackend:
             await self._send_turn("")
 
     async def _send_turn(self, text: str) -> None:
+        self._busy, self._stale, self._buf, self._said, self._calls = True, False, "", False, 0
+        if self._restart:
+            await self._restart_cli()
+            if self._closing:
+                return
         parts: list[str] = []
+        fresh, self._fresh = self._fresh, False
+        if fresh and self._hist:
+            parts.append("Earlier in this session:\n" + "\n".join(self._hist))
         if self._results:
             parts.append(
                 "Results of your calls:\n" + "\n".join(json.dumps(r, ensure_ascii=False) for r in self._results)
@@ -284,16 +328,19 @@ class ClaudeCliLiveBackend:
             self._results = []
         if text:
             parts.append(text)
+            self._hist.append("User: " + text[:200])
         content: list[dict] = []
-        # LiveAgent only sends changed frames; each one is attached once, never resent.
-        if self._frame is not None:
-            f, self._frame = self._frame, None
+        # LiveAgent only sends changed frames; each one is attached once. The one re-send:
+        # a new session has never seen the last image.
+        new, self._frame = self._frame, None
+        f = new if new is not None or not fresh else self._last_frame
+        if f is not None:
             content.append({"type": "image", "source": {"type": "base64", "media_type": f.mime, "data": f.b64()}})
-            self.frames_sent += 1
+            self._last_frame = f
+            self.frames_sent += new is not None
         elif self.frames_sent:
             parts.append("(screen unchanged since the last image)")
         content.append({"type": "text", "text": "\n\n".join(parts) or "(no screenshot yet)"})
-        self._busy, self._stale, self._buf, self._said, self._calls = True, False, "", False, 0
         await self._cli_send({"type": "user", "message": {"role": "user", "content": content}})
 
     async def _cli_send(self, msg: dict) -> None:
@@ -322,6 +369,7 @@ class ClaudeCliLiveBackend:
             await self.q.put(LiveEvent("tool_call", call_id=cid, name=name, args=args))
             return
         await self.q.put(LiveEvent("transcript_out", text=("\n" if self._said else "") + line.rstrip()))
+        self._hist.append("Assistant: " + line.strip()[:200])
         self._said = True
 
     async def _on_cli(self, msg: dict) -> None:
@@ -351,9 +399,13 @@ class ClaudeCliLiveBackend:
             )
             calls, stale = self._calls, self._stale
             self._busy, self._stale, self._buf = False, False, ""
+            self._restart = self._restart or tokens_in > self.max_context_tokens
             if not stale and not calls:
                 await self.q.put(LiveEvent("turn_complete"))
             await self._next()
+            if self._restart and not (self._busy or self._awaiting or self._restarting or self._queued is not None):
+                await self._restart_cli()
+                await self._next()  # an utterance that arrived during the restart
 
     async def _barge_in(self) -> None:
         """The user started a new utterance while Claude was still on the last one."""
@@ -379,8 +431,12 @@ class ClaudeCliLiveBackend:
         n = msg.get("utterance")
         text = str(msg.get("text") or "")
         if n != self._utt:
-            self._utt, self._heard = n, ""
+            self._utt, self._heard, self._barged = n, "", False
             await self.q.put(LiveEvent("activity", active=True))
+        # A filler ("อืม") never interrupts: wait for the first real word.
+        heard = str(msg.get("display_text") or text) if kind == "final" else text
+        if not self._barged and not is_filler(heard):
+            self._barged = True
             await self._barge_in()
         if kind == "partial":
             # Only an extension of what was shown is appended; rewrites wait for the final.
@@ -396,11 +452,12 @@ class ClaudeCliLiveBackend:
             await self._turn(final)
 
     # ------------------------------------------------------------------ readers
-    async def _read_cli(self) -> None:
-        assert self._proc is not None
-        while (msg := await self._proc.recv()) is not None:
-            await self._on_cli(msg)
-        await self._fail("the Claude CLI stopped")
+    async def _read_cli(self, proc: ProcessTransport) -> None:
+        while (msg := await proc.recv()) is not None:
+            if proc is self._proc:  # a replaced session's last words are dropped
+                await self._on_cli(msg)
+        if proc is self._proc:
+            await self._fail("the Claude CLI stopped")
 
     async def _read_asr(self) -> None:
         try:
@@ -462,6 +519,12 @@ class ClaudeCliLiveBackend:
 
 def create(model: str, config, silence_ms: int = 700, **kw) -> ClaudeCliLiveBackend:
     asr = os.environ.get("FREEFALL_OPENTHAI_ASR_URL") or (config.base_urls or {}).get("openthai-asr") or DEFAULT_ASR_URL
+    try:
+        limit = int(os.environ.get("FREEFALL_CLAUDE_CLI_MAX_CONTEXT", ""))
+    except ValueError:
+        limit = 0
+    if limit > 0:
+        kw.setdefault("max_context_tokens", limit)
     return ClaudeCliLiveBackend(
         model or "sonnet",
         claude=find_claude(config),
