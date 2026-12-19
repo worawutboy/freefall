@@ -17,7 +17,7 @@ from freefall.live.screen_map import (
     TargetMemory,
     screen_names,
 )
-from freefall.live.resolve import Resolver
+from freefall.live.resolve import Resolver, match_ax
 
 CANDS = [
     dict(role="AXButton", label="Send", x=10, y=10, w=40, h=20),
@@ -139,14 +139,17 @@ def test_ax_success_learns_and_stale_entry_is_replaced(tmp_path):
     async def run():
         r, mem, box = _resolver(tmp_path, cands)
         f = await r.find("send", wait_s=0)  # fuzzy AX match: description != label
-        assert f.via == "ax" and mem.get("com.app", "send") == ("AXButton", "Send message")
+        assert f.via == "ax" and mem.get("com.app", "send") is None  # not before an act on it is verified
+        r.confirm(f)
+        assert mem.get("com.app", "send") == ("AXButton", "Send message")
         # exact name: nothing to remember
-        assert await r.find("send message", wait_s=0)
+        r.confirm(await r.find("send message", wait_s=0))
         assert mem.get("com.app", "send message") is None
         # the label was renamed: stale entry falls through, normal tiers win, entry replaced
         box["cands"] = [dict(role="AXButton", label="Send now", x=0, y=0, w=10, h=10)]
         f = await r.find("send", wait_s=0)
         assert f.via == "ax" and r.stats["memory"] == 0
+        r.confirm(f)
         assert mem.get("com.app", "send") == ("AXButton", "Send now")
 
     asyncio.run(run())
@@ -185,3 +188,38 @@ def test_disabled_by_config_and_cwd_cannot_set_it(tmp_path):
     asyncio.run(run())
     assert "live_target_memory" in CWD_CONFIG_UNTRUSTED
     assert Config().live_target_memory is True
+
+
+# ------------------------------------------------------------------ Unicode (Thai) matching
+THAI = [
+    dict(role="AXRow", title="DPO report 2026", x=10, y=10, w=200, h=20),
+    dict(role="AXRow", title="ไฟล์สำหรับ DPO รีวิว", x=10, y=40, w=200, h=20),
+    dict(role="AXButton", label="บันทึกข้อมูล", x=10, y=70, w=80, h=20),
+    dict(role="AXButton", label="ยกเลิก", x=100, y=70, w=80, h=20),
+    dict(role="AXButton", label="Send", x=200, y=70, w=40, h=20),
+]
+
+
+def _hit(target, cands=THAI):
+    m = match_ax(target, cands)
+    return m[0].get("title") or m[0].get("label") if m else None
+
+
+def test_pure_thai_label_matches_exactly():
+    assert _hit("บันทึกข้อมูล") == "บันทึกข้อมูล"
+    assert _hit("ยกเลิก") == "ยกเลิก"
+
+
+def test_thai_english_mix_picks_the_thai_row_over_another_dpo_row():
+    assert _hit("ไฟล์สำหรับ DPO รีวิว") == "ไฟล์สำหรับ DPO รีวิว"
+    # without the Thai row, the other "DPO" row is no match: three Latin letters are not the name
+    assert _hit("ไฟล์สำหรับ DPO รีวิว", [THAI[0]]) is None
+
+
+def test_near_miss_thai_label_still_matches_and_an_unrelated_one_does_not():
+    assert _hit("บันทึกข้อมูย") == "บันทึกข้อมูล"  # one character differs (ASR)
+    assert _hit("ปิดหน้าต่าง") is None
+
+
+def test_latin_matching_is_unchanged():
+    assert _hit("send button") == "Send" and _hit("the DPO report") == "DPO report 2026"

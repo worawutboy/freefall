@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -110,6 +112,50 @@ def words(text: str) -> list[str]:
     return out
 
 
+DICE_MIN = 0.6  # bigram similarity that still counts as the same label (one Thai character off)
+
+
+def squash(text: str) -> str:
+    """NFC, lowercased, letters, marks and digits only: Thai vowel and tone
+    marks are combining characters (category M) and stay."""
+    return "".join(ch for ch in unicodedata.normalize("NFC", text).lower() if unicodedata.category(ch)[0] in "LMN")
+
+
+def non_latin(text: str) -> bool:
+    return any(ch.isalpha() and not ch.isascii() for ch in text)
+
+
+def latin_share(text: str) -> float:
+    """Share of the letters in `text` that `words` can see (ASCII)."""
+    letters = [ch for ch in squash(text) if unicodedata.category(ch)[0] == "L"]
+    return sum(ch.isascii() for ch in letters) / len(letters) if letters else 0.0
+
+
+def dice(a: str, b: str) -> float:
+    if len(a) < 2 or len(b) < 2:
+        return 1.0 if a == b else 0.0
+    x, y = Counter(a[i : i + 2] for i in range(len(a) - 1)), Counter(b[i : i + 2] for i in range(len(b) - 1))
+    return 2 * sum((x & y).values()) / (sum(x.values()) + sum(y.values()))
+
+
+def unicode_score(target: str, c: dict) -> float:
+    """How well a target with non-Latin letters names `c`: exact 1.0, one
+    containing the other 0.7-0.9 (by length ratio), else bigram Dice >= DICE_MIN."""
+    t = squash(target)
+    best = 0.0
+    for k in ("title", "label", "placeholder", "id", "value"):
+        n = squash(str(c.get(k) or ""))
+        if not n or not t:
+            continue
+        if n == t:
+            return 1.0
+        if t in n or n in t:
+            best = max(best, 0.7 + 0.2 * min(len(n), len(t)) / max(len(n), len(t)))
+        elif (d := dice(t, n)) >= DICE_MIN:
+            best = max(best, d * 0.9)
+    return best
+
+
 @dataclass
 class Found:
     x: int
@@ -122,6 +168,8 @@ class Found:
     # The ax.query element it was found as, cleaned for the safety gate;
     # None for a grounder's point, which names no element.
     element: dict[str, Any] | None = None
+    # (description, AX element) to remember once an act on it is verified (Resolver.confirm).
+    learn: tuple[str, dict] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -136,7 +184,7 @@ def describe(c: dict) -> str:
     return f"{c.get('role', '')} '{name}'".strip()
 
 
-def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
+def score_candidate(target_words: list[str], roles: set[str] | None, c: dict, target: str = "") -> float:
     cw = set(words(candidate_text(c)))
     if not target_words:
         s = 0.6 if roles else 0.0
@@ -145,6 +193,10 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
             1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
         )
         s = hit / len(target_words)
+    if non_latin(target):
+        # The ASCII words are only part of the name ("ไฟล์สำหรับ DPO รีวิว" -> "dpo"):
+        # they count for their share of the letters, the whole label counts in full.
+        s = max(s * latin_share(target), unicode_score(target, c))
     role = c.get("role", "")
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
@@ -166,7 +218,7 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
-    scored = [(score_candidate(content, roles, c), c) for c in candidates]
+    scored = [(score_candidate(content, roles, c, target), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
     if not scored:
         return None
@@ -283,7 +335,7 @@ class Resolver:
         self.max_choices = max_choices
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0, "memory": 0}
 
-    def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
+    def _found(self, c: dict, via: str, t0: float, score: float, learn: str = "") -> Found:
         return Found(
             int(c["x"] + c["w"] / 2),
             int(c["y"] + c["h"] / 2),
@@ -293,15 +345,22 @@ class Resolver:
             score,
             c.get("role", ""),
             gate_element(c),
+            (learn, c) if learn else None,
         )
+
+    def confirm(self, found: Found) -> None:
+        """An act on `found` ran and its result was verified: remember the
+        match. A fuzzy match or a guessed choice that did nothing is never kept."""
+        if found.learn is not None:
+            self._learn(*found.learn)
+            found.learn = None
 
     def _app(self) -> str:
         return (self.app() if self.app is not None else "") or ""
 
     def _recall(self, target: str, cands: list[dict]) -> dict | None:
         """The element this app's memory says `target` meant, if it is still
-        on screen under the same role and label (exact: match_ax words are
-        ASCII only, so a Thai label never matches through it)."""
+        on screen under the same role and exactly the same label."""
         if self.memory is None or not (app := self._app()) or not (hit := self.memory.get(app, target)):
             return None
         role, label = hit
@@ -405,8 +464,7 @@ class Resolver:
             if m:
                 c, s = m
                 self.stats["ax"] += 1
-                self._learn(target, c)
-                return self._found(c, "ax", t0, s)
+                return self._found(c, "ax", t0, s, learn=target)
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
@@ -415,8 +473,7 @@ class Resolver:
             c = await self._choose(target, cands)
             if c is not None:
                 self.stats["ax_choice"] += 1
-                self._learn(target, c)
-                return self._found(c, "ax+choice", t0, 0.8)
+                return self._found(c, "ax+choice", t0, 0.8, learn=target)
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             try:
