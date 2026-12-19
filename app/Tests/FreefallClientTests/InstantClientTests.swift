@@ -19,6 +19,7 @@ import Testing
             default: return nil
             }
         }
+        e.closestApps = { _ in [] }
         e.performOpen = { t, activate in
             opens.calls.append((t, activate))
             return nil

@@ -702,8 +702,13 @@ public final class Executor {
             return t
         }
         if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
-        return ApplicationNames.installed(name)
+        if let t = ApplicationNames.installed(name) { return t }
+        return name.hasPrefix("/") || name.hasPrefix("~") ? nil : AppMatcher.resolve(name)
     }
+
+    /// The nearest app names, listed in `open_not_found` so the model can retry with an exact one.
+    /// Replaceable in tests.
+    public var closestApps: (String) -> [String] = { AppMatcher.closest($0) }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
     /// bring it forward (drive); background opens without taking focus.
@@ -777,7 +782,9 @@ public final class Executor {
                 }
                 target = .link(url: url, browser: browser)
             } else {
-                guard let resolved = resolveOpen(name) else { return fail("open_not_found") }
+                guard let resolved = resolveOpen(name) else {
+                    return fail(AppMatcher.notFound(closestApps(name)))
+                }
                 target = resolved
             }
         } catch let error as OpenTarget.LinkError {
