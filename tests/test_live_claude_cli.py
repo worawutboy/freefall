@@ -590,3 +590,36 @@ def test_asr_dump(tmp_path, monkeypatch, mode):
         assert (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()) == (1, 2, 16_000, 1600)
     assert "text: สวัสดี" in wav.with_suffix(".txt").read_text(encoding="utf-8")
     assert oct(wav.stat().st_mode & 0o777) == "0o600" and oct(out.stat().st_mode & 0o777) == "0o700"
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_live_jsonl(tmp_path, monkeypatch, on):
+    out = tmp_path / "dump"
+    if on:
+        monkeypatch.setenv("FREEFALL_ASR_DUMP_DIR", str(out))
+    else:
+        monkeypatch.delenv("FREEFALL_ASR_DUMP_DIR", raising=False)
+
+    async def go():
+        async with rig(tmp_path, [{"parts": [ACT]}, {"parts": ["เสร็จแล้ว"]}]) as (b, asr, _):
+            await b.send_frame(frame())
+            asr.say("final", 1, "เปิดแท็บใหม่")
+            (call,) = [e for e in await take(b, lambda e: e.kind == "tool_call") if e.kind == "tool_call"]
+            await b.send_tool_result(call.call_id, call.name, {"ok": True})
+            await take(b, lambda e: e.kind == "turn_complete")
+
+    asyncio.run(go())
+    if not on:
+        assert not out.exists()
+        return
+    path = out / "live.jsonl"
+    rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    kinds = [r["kind"] for r in rows]
+    for a, b in zip(["heard", "turn", "call", "result", "said"], ["turn", "call", "result", "said"]):
+        assert kinds.index(a) < kinds.index(b)
+    by = {r["kind"]: r for r in rows}
+    assert by["heard"]["display_text"] == "เปิดแท็บใหม่" and rows[kinds.index("turn")]["image"] is True
+    assert by["call"]["args"] == {"lines": ["press cmd+t"]} and '"ok": true' in by["result"]["result"]
+    assert by["said"]["text"] == "เสร็จแล้ว" and by["turn_end"]["output_tokens"] == 3
+    assert "fake" not in path.read_text(encoding="utf-8")  # image bytes never logged
+    assert oct(path.stat().st_mode & 0o777) == "0o600" and oct(out.stat().st_mode & 0o777) == "0o700"

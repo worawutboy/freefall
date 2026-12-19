@@ -252,7 +252,22 @@ class ClaudeCliLiveBackend:
         d = os.environ.get("FREEFALL_ASR_DUMP_DIR", "")
         self._dump_dir = d if os.path.isabs(d) else ""
         self._dump_pcm = bytearray()
+        self._live_log = os.path.join(self._dump_dir, "live.jsonl") if self._dump_dir else ""
         self._barged = False  # this utterance already interrupted Claude
+
+    def _jlog(self, kind: str, **fields: Any) -> None:
+        """Debug only: one JSON line in <dump dir>/live.jsonl. No cost when off; never raises."""
+        if not self._live_log:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._live_log), mode=0o700, exist_ok=True)
+            row = {"t": round(time.time(), 3), "kind": kind, **fields}
+            fd = os.open(self._live_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+        except Exception as exc:  # noqa: BLE001 - debug aid must not break Live
+            self._live_log = ""
+            log.warning("Live log turned off: %s", type(exc).__name__)
 
     # ------------------------------------------------------------------ connect
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
@@ -323,6 +338,7 @@ class ClaudeCliLiveBackend:
             return
         finally:
             self._restarting = False
+        self._jlog("cli_restart")
         old, self._proc = self._proc, proc
         self._fresh = True
         self._tasks = [t for t in self._tasks if not t.done()] + [asyncio.create_task(self._read_cli(proc))]
@@ -352,6 +368,7 @@ class ClaudeCliLiveBackend:
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         if self._awaiting.pop(call_id, None) is None:
             return  # cancelled or unknown: the model already moved on
+        self._jlog("result", id=call_id, name=name, result=json.dumps(result, ensure_ascii=False, default=str)[:2000])
         self._results.append({"call_id": call_id, "name": name, "result": result})
         await self._next()
 
@@ -403,6 +420,7 @@ class ClaudeCliLiveBackend:
         elif self.frames_sent:
             parts.append("(screen unchanged since the last image)")
         content.append({"type": "text", "text": "\n\n".join(parts) or "(no screenshot yet)"})
+        self._jlog("turn", text=content[-1]["text"][:2000], image=f is not None)
         await self._cli_send({"type": "user", "message": {"role": "user", "content": content}})
 
     async def _cli_send(self, msg: dict) -> None:
@@ -427,6 +445,7 @@ class ClaudeCliLiveBackend:
         if line.strip().startswith("CALL"):
             await self._call(parse_call(line, self.tools), line.strip()[:200])
             return
+        self._jlog("said", text=line.strip())
         await self.q.put(LiveEvent("transcript_out", text=("\n" if self._said else "") + line.rstrip()))
         self._hist.append("Assistant: " + line.strip()[:200])
         self._said = True
@@ -436,9 +455,11 @@ class ClaudeCliLiveBackend:
         self._calls += 1
         cid = f"cc_{self._n}"
         if isinstance(parsed, str):
+            self._jlog("call_error", id=cid, call=echo, error=parsed)
             self._results.append({"call_id": cid, "call": echo, "result": {"ok": False, "error": parsed}})
             return
         name, args = parsed
+        self._jlog("call", id=cid, name=name, args=args)
         self._awaiting[cid] = name
         await self.q.put(LiveEvent("tool_call", call_id=cid, name=name, args=args))
 
@@ -487,6 +508,12 @@ class ClaudeCliLiveBackend:
             await self.q.put(
                 LiveEvent("usage", usage=Usage(in_text=tokens_in, out_text=int(u.get("output_tokens") or 0)))
             )
+            self._jlog(
+                "turn_end",
+                input_tokens=tokens_in,
+                output_tokens=int(u.get("output_tokens") or 0),
+                is_error=bool(msg.get("is_error")),
+            )
             calls, stale = self._calls, self._stale
             self._busy, self._stale, self._buf = False, False, ""
             self._restart = self._restart or tokens_in > self.max_context_tokens
@@ -501,11 +528,13 @@ class ClaudeCliLiveBackend:
         """The user started a new utterance while Claude was still on the last one."""
         if not (self._busy and not self._stale) and not self._awaiting:
             return
+        self._jlog("barge_in", busy=self._busy, awaiting=len(self._awaiting))
         await self.q.put(LiveEvent("interrupted"))
         if self._awaiting:
             await self.q.put(LiveEvent("tool_cancel", args={"ids": list(self._awaiting)}))
             self._awaiting.clear()
         if self._busy:
+            self._jlog("interrupt")
             self._stale, self._buf = True, ""
             await self._cli_send(
                 {"type": "control_request", "request_id": f"int_{self._n}", "request": {"subtype": "interrupt"}}
@@ -536,6 +565,7 @@ class ClaudeCliLiveBackend:
             return
         final = str(msg.get("display_text") or text).strip()
         self._utt, self._heard = None, ""
+        self._jlog("heard", utterance=n, text=text, display_text=final)
         if self._dump_dir:
             self._dump(n, text, final)
         await self.q.put(LiveEvent("transcript_in", text=final, final=True))
