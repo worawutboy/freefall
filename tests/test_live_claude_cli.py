@@ -697,3 +697,17 @@ def test_live_effort_config_is_validated_and_reaches_the_backend(tmp_path, monke
     f.write_text('live_effort = "ultra"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="live_effort"):
         load_config(f)
+
+
+def test_a_note_rides_on_the_next_turn_and_answers_nothing_by_itself(tmp_path):
+    async def run():
+        async with rig(tmp_path, [{"parts": ["ได้"]}]) as (b, asr, log):
+            b.add_note("[Freefall note] Mode is now drive.")
+            await asyncio.sleep(0.2)
+            assert not sent(log)  # no turn of its own
+            asr.say("final", 1, "เปิดแอป")
+            await take(b, lambda e: e.kind == "turn_complete")
+            assert text_of(sent(log)[0]) == "[Freefall note] Mode is now drive.\n\nเปิดแอป"
+            assert "Note: [Freefall note] Mode is now drive." in b._hist
+
+    asyncio.run(run())

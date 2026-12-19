@@ -1457,3 +1457,54 @@ def test_live_checker_feeds_check_and_the_ax_chooser_but_not_the_gate(monkeypatc
             await s.close()
 
     asyncio.run(run())
+
+
+def test_live_is_told_the_mode_at_start_and_when_it_changes(monkeypatch):
+    from freefall.live.fake import FakeLiveBackend
+
+    prompts = []
+    real = FakeLiveBackend.connect
+
+    async def connect(self, system, tools):
+        prompts.append(system)
+        return await real(self, system, tools)
+
+    monkeypatch.setattr(FakeLiveBackend, "connect", connect)
+
+    async def run():
+        s, _ = local_session()
+        s.modes = {"dry-run", "drive"}
+        s.mode = "drive"
+        await s.live_start()
+        try:
+            assert (
+                prompts[0]
+                .rstrip()
+                .endswith("Current mode: Drive: the real mouse and keyboard, so system-wide shortcuts work.")
+            )
+            s.live.backend.send_text = AsyncMock()
+            s.mode = "drive"  # no change: no note
+            s.mode = "background"
+            s.mode = "background"
+            await asyncio.sleep(0)
+            s.live.backend.send_text.assert_awaited_once()
+            note = s.live.backend.send_text.await_args.args[0]
+            assert note.startswith("[Freefall note] Mode is now background.") and "Background:" in note
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_the_live_prompt_sends_a_failed_open_to_the_closest_names_then_spotlight():
+    from freefall.live.agent import LIVE_PROMPT
+
+    assert 'If open "Name" fails, try the closest names it returns first.' in LIVE_PROMPT
+    assert "the mode is Drive" in LIVE_PROMPT and "instead of asking the user" in LIVE_PROMPT
+
+
+def test_return_in_a_search_field_does_not_ask_but_unknown_or_plain_fields_do():
+    from freefall.safety.gate import return_may_send
+
+    assert not return_may_send({"role": "AXSearchField", "name": "Spotlight Search"})
+    assert return_may_send({"role": "AXTextArea", "name": "Message"})

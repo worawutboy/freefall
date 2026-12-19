@@ -258,6 +258,17 @@ MAX_TALK_S = 120
 
 
 class Session:
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @mode.setter
+    def mode(self, value: str) -> None:
+        self._mode = value
+        live = getattr(self, "live", None)
+        if live is not None:  # Live must know where its keys go
+            live.mode_changed(value)
+
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
         self.local = ws is None
@@ -269,7 +280,7 @@ class Session:
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
-        self.mode = "dry-run"
+        self._mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
         self._publish_lock = asyncio.Lock()

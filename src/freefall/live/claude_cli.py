@@ -246,6 +246,7 @@ class ClaudeCliLiveBackend:
         self._queued: str | None = None  # newest utterance waiting for the turn to end
         # Session restart: the CLI keeps every turn (and image) in its history.
         self._prompt = ""
+        self._notes: list[str] = []  # Freefall notes, prepended to the next turn
         self._hist: deque[str] = deque(maxlen=6)  # short texts carried into a new session
         self._restart = False  # over max_context_tokens: restart at the next idle point
         self._restarting = False
@@ -372,6 +373,11 @@ class ClaudeCliLiveBackend:
     async def send_text(self, text: str) -> None:
         await self._turn(text)
 
+    def add_note(self, text: str) -> None:
+        """Text for the model that needs no answer: it goes in front of the next turn."""
+        self._notes.append(text)
+        self._hist.append("Note: " + text[:200])
+
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         if self._awaiting.pop(call_id, None) is None:
             return  # cancelled or unknown: the model already moved on
@@ -413,6 +419,9 @@ class ClaudeCliLiveBackend:
                 "Results of your calls:\n" + "\n".join(json.dumps(r, ensure_ascii=False) for r in self._results)
             )
             self._results = []
+        if self._notes:
+            parts.append("\n".join(self._notes))
+            self._notes = []
         if text:
             parts.append(text)
             self._hist.append("User: " + text[:200])

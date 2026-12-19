@@ -44,6 +44,7 @@ Tools:
   Inside @"..." write the exact text or label you see on the element (@"ไฟล์สำหรับ DPO รีวิว", @"Send"), not where it is or what colour it is. Only for an element with no text (an icon) describe it briefly (@"Safari icon in the Dock"). A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
   To open or switch to an app or a folder, write open "Name" (open "Safari", open "Downloads"): fastest, and it works in every mode.
+  If open "Name" fails, try the closest names it returns first. If none fits and the mode is Drive, search instead of asking the user: {"press cmd+space (Spotlight)" if sys.platform != "win32" else "press win (Start)"}, type the name the user said, check the first result with find or check, then press return.
   To go to a website, write open "https://facebook.com" (it opens in the default browser): no address bar typing and no Return, which asks the user first. Spotlight, Launchpad, the Dock and other system-wide shortcuts work only in Drive mode (the real mouse and keyboard).
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
@@ -55,6 +56,18 @@ Tools:
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job. Delegate any job of more than a few steps, one that reads and decides across pages or apps, or one that needs careful judgment: the planner is a stronger model. Do quick one- or two-step actions yourself.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+
+MODE_LINES = {
+    "drive": "Drive: the real mouse and keyboard, so system-wide shortcuts work.",
+    "background": "Background: input goes to the shared app only; system-wide shortcuts do not work.",
+    "dry-run": "Dry-run: actions are checked but not performed.",
+    "guide": "Guide: you show where on screen and never act.",
+}
+
+
+def mode_line(mode: str) -> str:
+    return "Current mode: " + MODE_LINES.get(mode, mode)
+
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -318,10 +331,12 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+        self.mode_told = ""
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        self.mode_told = getattr(self.s, "mode", "")  # (a test double may have none)
+        await self.backend.connect(LIVE_PROMPT + ("\n\n" + mode_line(self.mode_told) if self.mode_told else ""), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -338,6 +353,19 @@ class LiveAgent:
             t.cancel()
         await asyncio.gather(*others, return_exceptions=True)
         await self.backend.close()
+
+    def mode_changed(self, mode: str) -> None:
+        """The session's mode changed: tell the model once, as text."""
+        if self.closed or mode == self.mode_told:
+            return
+        self.mode_told = mode
+        note = f"[Freefall note] Mode is now {mode}. {mode_line(mode)}"
+        if hasattr(self.backend, "add_note"):  # rides on the next turn, answers nothing by itself
+            self.backend.add_note(note)
+            return
+        t = asyncio.create_task(self.backend.send_text(note))
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
 
     def cancel_tools(self) -> list[asyncio.Task]:
         """Cancel the running tool calls and return them, so a caller can wait
