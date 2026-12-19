@@ -126,6 +126,9 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "reasoning_effort",
         # Goes into the claude-cli Live prompt: a cloned repo may not write it.
         "speech_words",
+        # Writes what Live resolved to a file in the data folder; the user's
+        # switch stays off whatever a cloned repo says.
+        "live_target_memory",
     }
 )
 
@@ -285,6 +288,9 @@ class Config:
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
+    # Live remembers, per app, which element a description resolved to
+    # (data_dir/live-targets.json: roles and labels only).
+    live_target_memory: bool = True
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off

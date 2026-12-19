@@ -32,6 +32,7 @@ from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
+from .screen_map import screen_names
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -64,6 +65,7 @@ OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
 # the client starts playing a little after the audio arrives here.
 PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
+SCREEN_NAMES_TIMEOUT_S = 0.4  # element names with a frame: skipped when AX is slower
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 
@@ -318,11 +320,19 @@ class LiveAgent:
         self.duplex = getattr(backend, "full_duplex", False) is True
         if hasattr(backend, "keep_calls"):  # claude-cli: speech keeps a call waiting on a confirmation
             backend.keep_calls = lambda: bool(session.asking)
+        if hasattr(backend, "screen_names"):  # claude-cli: element names ride with each new frame
+            backend.screen_names = self._screen_names
         self.playing_until = NOT_PLAYING  # session clock: estimated end of the voice sent
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+
+    async def _screen_names(self) -> str:
+        if self.resolver.ax_query is None:
+            return ""
+        async with asyncio.timeout(SCREEN_NAMES_TIMEOUT_S):
+            return screen_names(await self.resolver.ax_query())
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
