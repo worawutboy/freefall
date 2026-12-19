@@ -124,8 +124,26 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        # Goes into the claude-cli Live prompt: a cloned repo may not write it.
+        "speech_words",
     }
 )
+
+
+ASR_LATENCIES_MS = (80, 320, 560, 1120)
+MAX_SPEECH_WORDS = 200
+MAX_SPEECH_WORD_CHARS = 64
+
+
+def clean_speech_words(words: list[str]) -> list[str]:
+    """Stripped, non-empty entries of at most 64 chars with no control chars
+    (newline included); the first 200 valid ones."""
+    out = []
+    for w in words:
+        w = w.strip()
+        if w and len(w) <= MAX_SPEECH_WORD_CHARS and w.isprintable():
+            out.append(w)
+    return out[:MAX_SPEECH_WORDS]
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -277,6 +295,11 @@ class Config:
     codex_effort: str = "low"  # reasoning effort per planner turn; "" = the model's default
     # Live "claude-cli:": the user's own Claude CLI, found and trusted like codex_bin.
     claude_bin: str = ""
+    # claude-cli Live only: words the user often says, added to its prompt so
+    # the model prefers those spellings (cleaned by clean_speech_words).
+    speech_words: list[str] = field(default_factory=list)
+    # claude-cli Live only: OpenThai ASR latency (ms); one of ASR_LATENCIES_MS.
+    asr_latency_ms: int = 560
 
     # Ollama: thinking is off by default so thinking models
     # answer with command lines fast. [ollama] think = true keeps it on for
@@ -615,6 +638,12 @@ def load_config(
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    if cfg.asr_latency_ms not in ASR_LATENCIES_MS:
+        raise ConfigError(
+            f"asr_latency_ms must be one of {', '.join(map(str, ASR_LATENCIES_MS))}, not {cfg.asr_latency_ms!r} "
+            "(check FREEFALL_ASR_LATENCY_MS or the config file)"
+        )
+    cfg.speech_words = clean_speech_words(cfg.speech_words)
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local

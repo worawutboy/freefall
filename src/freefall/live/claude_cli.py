@@ -60,8 +60,16 @@ with CALL followed by a single JSON object on the same line, for example:
 CALL {"name": "act", "args": {"lines": ["press cmd+t"]}}
 Put each call on its own line. Every other line is text shown to the user.
 The results of your calls arrive in the next message as JSON. Each user
-message holds what the user said (from speech recognition, so it may contain
-mistakes) and the newest screenshot when the screen changed.
+message holds what the user said and the newest screenshot when the screen
+changed.
+
+The user's words come from Thai speech recognition (th-mix), so they may be
+wrong. English words and app or site names often come out as similar-sounding
+Thai or as other words. For example "ฟรีฟอร์น" means "Freefall" and "แท็ก"
+means "แท็บ" ("เปิดแท็กใหม่ในซาฟารี" is "open a new tab in Safari"). Read each
+request by how it sounds and pick the meaning that fits what is on screen and
+the earlier turns. If you are still unsure and the step cannot be undone, ask
+in a few words first.
 """
 
 
@@ -120,8 +128,11 @@ def is_filler(text: str) -> bool:
     return all(w in FILLERS for w in words)
 
 
-def tool_prompt(system: str, tools: Sequence[ToolSpec]) -> str:
-    lines = [system.rstrip(), "", "## Tools", ""]
+def tool_prompt(system: str, tools: Sequence[ToolSpec], speech_words: Sequence[str] = ()) -> str:
+    lines = [system.rstrip(), ""]
+    if speech_words:
+        lines += ["Words the user often says (prefer these spellings): " + ", ".join(speech_words), ""]
+    lines += ["## Tools", ""]
     for t in tools:
         lines.append(f"- {t.name}: {t.description}")
         lines.append(f"  args (JSON schema): {json.dumps(t.parameters, ensure_ascii=False)}")
@@ -159,7 +170,11 @@ class ClaudeCliLiveBackend:
         end_silence_ms: int = 700,
         base_url: str = "",
         max_context_tokens: int = 60_000,
+        latency_ms: int = 560,
+        speech_words: Sequence[str] = (),
     ):
+        self.latency_ms = latency_ms
+        self.speech_words = list(speech_words)
         self.max_context_tokens = max_context_tokens
         self.model = model or "sonnet"
         self.name = f"claude-cli:{self.model}"
@@ -208,7 +223,9 @@ class ClaudeCliLiveBackend:
         try:
             # proxy=None: a proxy would carry the voice off this Mac.
             self._ws = await ws_connect(self.asr, proxy=None, open_timeout=10, max_size=1 << 20)
-            await self._ws.send(json.dumps({"lang": self.lang, "end_silence_ms": self.end_silence_ms}))
+            await self._ws.send(
+                json.dumps({"lang": self.lang, "end_silence_ms": self.end_silence_ms, "latency_ms": self.latency_ms})
+            )
             async with asyncio.timeout(10):
                 reply = json.loads(await self._ws.recv())
         except (OSError, TimeoutError, ConnectionClosed, ValueError) as exc:
@@ -219,7 +236,7 @@ class ClaudeCliLiveBackend:
             await self._close_ws()
             raise ProviderError(f"OpenThai ASR refused the session: {detail}")
         self._tmp = tempfile.mkdtemp(prefix="freefall-claude-")
-        self._prompt = tool_prompt(system, tools)
+        self._prompt = tool_prompt(system, tools, self.speech_words)
         try:
             self._proc = await self._start_cli()
         except ProviderError:
@@ -533,5 +550,7 @@ def create(model: str, config, silence_ms: int = 700, **kw) -> ClaudeCliLiveBack
         # ponytail: Thai needs a longer pause than live_silence_ms's 300 ms default; 700..3000 (server range).
         end_silence_ms=max(700, min(3000, int(silence_ms))),
         base_url=config.base_url_unchecked("claude-cli"),
+        latency_ms=getattr(config, "asr_latency_ms", 560),
+        speech_words=getattr(config, "speech_words", ()),
         **kw,
     )
