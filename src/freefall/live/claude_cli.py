@@ -31,7 +31,7 @@ import time
 import wave
 from collections import deque
 from pathlib import Path
-from typing import Any, AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Callable, Sequence
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import connect as ws_connect
@@ -237,6 +237,10 @@ class ClaudeCliLiveBackend:
         self._blk: str | None = None  # `<invoke>` markup being collected (never shown)
         self._dropping = False  # an oversized markup block is being skipped
         self._awaiting: dict[str, str] = {}  # call_id -> name, waiting for send_tool_result
+        # Set by LiveAgent: True while a call waits on the user's confirmation.
+        # Speech then keeps the call (the user may be saying yes or no to it,
+        # Session.voice_answer); the utterance is the next turn after its result.
+        self.keep_calls: Callable[[], bool] = lambda: False
         self._results: list[dict] = []  # sent with the next turn
         self._queued: str | None = None  # newest utterance waiting for the turn to end
         # Session restart: the CLI keeps every turn (and image) in its history.
@@ -527,6 +531,8 @@ class ClaudeCliLiveBackend:
     async def _barge_in(self) -> None:
         """The user started a new utterance while Claude was still on the last one."""
         if not (self._busy and not self._stale) and not self._awaiting:
+            return
+        if self._awaiting and self.keep_calls():
             return
         self._jlog("barge_in", busy=self._busy, awaiting=len(self._awaiting))
         await self.q.put(LiveEvent("interrupted"))

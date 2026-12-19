@@ -26,7 +26,7 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from .. import draw
-from ..audio.utterance import is_stop
+from ..audio.utterance import is_stop, spoken_answer
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
@@ -53,6 +53,8 @@ Tools:
     answer "a written answer with details"    clear
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job. Delegate any job of more than a few steps, one that reads and decides across pages or apps, or one that needs careful judgment: the planner is a stronger model. Do quick one- or two-step actions yourself.
+
+Sending, deleting, paying and signing in wait for the user's confirmation on screen. Don't ask first in words; act, and tell the user in a few words they can say "ส่งเลย" or "ยืนยัน", or click Now. Only the user approves: never say they did. After "not confirmed", don't retry the same action another way (the Send button instead of Return) unless the user asks again.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
@@ -309,10 +311,13 @@ class LiveAgent:
         self.last_act_t: float | None = None
         self.agent_text = ""
         self.user_text = ""
+        self.utterance_t: float | None = None  # session clock: when the user's current utterance started
         self.closed = False
         # Full-duplex models (gemini-live-duplex-1) send no `interrupted` and
         # cancel no tool calls: the agent does both when the user talks.
         self.duplex = getattr(backend, "full_duplex", False) is True
+        if hasattr(backend, "keep_calls"):  # claude-cli: speech keeps a call waiting on a confirmation
+            backend.keep_calls = lambda: bool(session.asking)
         self.playing_until = NOT_PLAYING  # session clock: estimated end of the voice sent
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
         # Set by a spoken "stop" until the user speaks again: the agent's
@@ -491,9 +496,18 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
+            now = s.clock.now()
+            started = self.utterance_t if self.utterance_t is not None else now
+            self.utterance_t = None if ev.final else started
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
-            self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
+            self.trace.append({"t": round(now, 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
+            # Only the user's own speech transcript lands here (never the
+            # model's text or tool arguments): a whole-utterance yes or no
+            # answers a confirmation that was already waiting.
+            answer = spoken_answer(ev.text) if ev.final else None
+            if answer is not None and await s.voice_answer(answer, started):
+                self.trace.append({"t": round(now, 3), "voice_confirm": answer})
             if ev.final and self.duplex and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
@@ -511,6 +525,7 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self.utterance_t = s.clock.now()
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
@@ -539,7 +554,9 @@ class LiveAgent:
         told to drop it (`interrupted`), as the server does on other models."""
         s = self.s
         for cid, task in list(self._tool_tasks.items()):
-            if not task.done():
+            # A call waiting on a confirmation keeps waiting: the user may be
+            # answering it by voice (Session.voice_answer).
+            if not task.done() and not s.asking:
                 self._barged.add(cid)
                 task.cancel()
         if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:

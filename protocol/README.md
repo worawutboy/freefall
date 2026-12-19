@@ -59,6 +59,12 @@ on one side and not here fails the tests.
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.
 - A client without UI denies every `confirm.request`.
+- In Live the user may answer a pending `confirm.request` by voice: a whole
+  utterance that is a short yes or no ("ส่งเลย", "ยืนยัน", "cancel"), begun at
+  least 0.5 s after the request, from the user's speech transcript only (never
+  the model's words). The brain then sends `confirm.resolved {confirm_id,
+  approved, source: "voice"}`; the client closes that pill without a
+  `confirm.reply`. Whichever answer comes first counts.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
 ## Saved routines

@@ -47,6 +47,9 @@ from . import routines
 HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
+# A spoken answer counts only when the user started speaking this long after
+# the confirm.request went out, as a click does after BuddyModel.approveSettle.
+VOICE_SETTLE_S = 0.5
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # Planners with a local process to start before the first request (Codex's
@@ -278,6 +281,9 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        # confirm_id -> session clock time its confirm.request went out
+        # (WireGate.ask), oldest first: what a spoken yes or no may answer.
+        self.asking: dict[str, float] = {}
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -436,6 +442,23 @@ class Session:
         future = self.pending.get(key)
         if future and not future.done():
             future.set_result(value)
+
+    async def voice_answer(self, approved: bool, started: float) -> str | None:
+        """The user's spoken yes or no (Live, their own speech transcript)
+        answers the oldest pending confirmation asked at least
+        VOICE_SETTLE_S before they started speaking, as if the client had
+        answered, and tells the client to close its pill. An utterance begun
+        before the pill (or in its first moment) answers nothing; one
+        utterance answers at most one confirmation; a client answer that came
+        first wins. Returns the confirm_id answered, or None."""
+        for key, asked in list(self.asking.items()):
+            future = self.pending.get(key)
+            if started < asked + VOICE_SETTLE_S or future is None or future.done():
+                continue
+            future.set_result(approved)
+            await self.emit("confirm.resolved", confirm_id=key, approved=approved, source="voice")
+            return key
+        return None
 
     def validate_mode(self, mode):
         if mode not in MODES or mode not in self.modes:

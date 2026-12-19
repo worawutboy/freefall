@@ -938,6 +938,11 @@ public final class ClientSession {
         case EventType.confirmRequest:
             guard !takeoverPending else { return }
             if let r = try? env.payload(ConfirmRequest.self) { confirm(r) }
+        case EventType.confirmResolved:
+            if let r = try? env.payload(ConfirmResolved.self) {
+                overlay?.model.confirmResolved(id: r.confirm_id, approved: r.approved,
+                                               source: BuddyModel.ConfirmSource(rawValue: r.source) ?? .program)
+            }
         case EventType.inkDraw:
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:

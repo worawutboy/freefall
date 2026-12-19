@@ -71,6 +71,21 @@ import FreefallCore
         #expect(b.log.isEmpty)
     }
 
+    /// `confirm.resolved` (the user said yes or no in Live): the pill closes,
+    /// is not answered again, and the log names the voice. Another id is ignored.
+    @Test func aVoiceAnswerFromTheBrainClosesThePillWithoutAnsweringIt() {
+        let (m, b) = model()
+        m.confirmResolved(id: "other", approved: true, source: .voice)
+        #expect(m.confirm != nil && b.log.isEmpty)
+        m.confirmResolved(id: "c1", approved: true, source: .voice)
+        #expect(m.confirm == nil && b.answers.isEmpty && m.state == .working)
+        #expect(b.log == ["confirmation c1 approved (voice)"])
+        let (n, d) = model()
+        n.confirmResolved(id: "c1", approved: false, source: .voice)
+        #expect(n.confirm == nil && d.answers.isEmpty && n.state == .idle)
+        #expect(d.log == ["confirmation c1 declined (voice)"])
+    }
+
     /// Return still on its way from the agent's typed line must not press Now:
     /// the pill has Esc for Cancel and no default action. (Read from the
     /// source: SwiftUI does not expose a view's shortcuts.)

@@ -140,3 +140,62 @@ def is_stop(text: str) -> bool:
     # "stop, stop" / "arrête arrête"
     parts = s.split()
     return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
+
+
+# A spoken answer to a pending confirmation (Live): the user's whole
+# utterance, after the fillers, must be exactly one of these. "ส่ง" inside a
+# longer sentence ("ส่งไปที่ไหน") is no answer and the pill stays. The words
+# come only from the user's own speech transcript (LiveAgent, transcript_in
+# finals), never from the model's text or tool arguments.
+CONFIRM_PHRASES = {
+    True: (
+        # Thai
+        "ส่ง",
+        "ส่งเลย",
+        "กดส่ง",
+        "กดส่งเลย",
+        "ยืนยัน",
+        "ตกลง",
+        "ได้",
+        "ได้เลย",
+        "ใช่",
+        "เอาเลย",
+        "ทำเลย",
+        "โอเค",
+        # English
+        "yes",
+        "confirm",
+        "send",
+        "send it",
+        "go ahead",
+        "do it",
+        "ok",
+        "okay",
+    ),
+    False: ("ไม่", "ไม่ต้อง", "ยกเลิก", "หยุด", "อย่า", "no", "cancel", "stop", "don't", "dont"),
+}
+ANSWER_MAX_WORDS = 6
+_ANSWER_LEAD = re.compile(r"^(?:(?:อืม|เออ|เอ่อ|อ่า|อือ|um|uh|hmm)\s*)+")
+_ANSWER_TRAIL = re.compile(r"(?:\s*(?:ครับ|คับ|ค่ะ|คะ|ฮะ|นะ|จ้ะ|จ้า|please))+$")
+
+
+def _answer_key(text: str) -> str:
+    # Thai is written without spaces and its vowel and tone marks are
+    # combining characters, so this keeps them (unlike _norm) and compares
+    # without spaces: "กด ส่ง เลย" is "กดส่งเลย".
+    s = "".join(" " if unicodedata.category(ch)[0] == "P" and ch != "'" else ch for ch in text.lower())
+    s = " ".join(s.replace("’", "'").split())
+    s = _ANSWER_TRAIL.sub("", _ANSWER_LEAD.sub("", s))
+    return s.replace(" ", "")
+
+
+_ANSWERS = {_answer_key(p): approved for approved, phrases in CONFIRM_PHRASES.items() for p in phrases}
+
+
+def spoken_answer(text: str) -> bool | None:
+    """True for a whole-utterance yes ("กดส่งเลยฮะ", "go ahead"), False for
+    a no ("ยกเลิก", "cancel"), None for anything else."""
+    words = clean_transcript(text)
+    if not words or len(words.split()) > ANSWER_MAX_WORDS:
+        return None
+    return _ANSWERS.get(_answer_key(words))

@@ -36,6 +36,8 @@ public enum EventType {
     public static let safetyStarted = "computer.safety.started"
     public static let safetyFinished = "computer.safety.finished"
     public static let confirmRequest = "confirm.request"
+    /// The brain answered a pending confirmation itself (the user's voice in Live).
+    public static let confirmResolved = "confirm.resolved"
     public static let inkDraw = "ink.draw"
     public static let say = "say"
     public static let taskUpdated = "task.updated"
@@ -605,6 +607,13 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
         self.summary = summary
         self.countdown_s = countdown
     }
+}
+
+/// `confirm.resolved`: close that pill without answering it again.
+public struct ConfirmResolved: Codable, Equatable, Sendable {
+    public var confirm_id: String
+    public var approved: Bool
+    public var source: String
 }
 
 public struct InkDraw: Codable, Equatable, Sendable {

@@ -163,6 +163,7 @@ public final class BuddyModel: ObservableObject {
         case click, key
         case accessibility = "accessibility action"
         case program  // Freefall itself: a time-out, a state change, a demo
+        case voice  // the user's spoken yes or no, judged by the brain (confirm.resolved); log only
     }
 
     /// No approval counts in the first `approveSettle` seconds of a pill: an
@@ -209,6 +210,17 @@ public final class BuddyModel: ObservableObject {
         confirm = nil
         if !approved { cancelPreview() }  // declined or timed out: the previewed line will not run
         onConfirm?(c.id, approved)
+        set(state: approved ? .working : .idle)
+    }
+
+    /// The brain answered pill `id` itself (`confirm.resolved`, the user's
+    /// voice in Live): close it without answering it again. Another pill, or
+    /// none, stays as it is.
+    public func confirmResolved(id: String, approved: Bool, source: ConfirmSource) {
+        guard let c = confirm, c.id == id else { return }
+        onLog?("confirmation \(c.id) \(approved ? "approved" : "declined") (\(source.rawValue))")
+        confirm = nil
+        if !approved { cancelPreview() }
         set(state: approved ? .working : .idle)
     }
 
