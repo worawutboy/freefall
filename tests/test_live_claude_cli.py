@@ -1,0 +1,292 @@
+"""Live `claude-cli:` backend: a fake `claude` executable and a fake OpenThai
+ASR WebSocket on 127.0.0.1 (no network, no real CLI)."""
+
+import asyncio
+import json
+import sys
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import pytest
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
+from freefall.config import Config
+from freefall.live import make_backend
+from freefall.live.agent import TOOLS
+from freefall.live.claude_cli import ClaudeCliLiveBackend, asr_lang, asr_url, claude_env, find_claude
+from freefall.providers.base import ProviderError
+from freefall.types import Frame
+
+FAKE_CLAUDE = """#!{python}
+import json, sys, time
+replies = json.load(open({replies!r}))
+log = open({log!r}, "a")
+def out(m):
+    sys.stdout.write(json.dumps(m) + "\\n"); sys.stdout.flush()
+i = 0
+while line := sys.stdin.readline():
+    log.write(line); log.flush()
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        out({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg["request_id"]}}}})
+    if msg.get("type") != "user":
+        continue
+    r = replies[i] if i < len(replies) else {{"parts": [""]}}
+    i += 1
+    if r.get("crash"):
+        sys.exit(1)
+    for part in r["parts"]:
+        if isinstance(part, (int, float)):
+            time.sleep(part)
+            continue
+        for k in range(0, len(part), 5):
+            delta = {{"type": "text_delta", "text": part[k:k + 5]}}
+            out({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": delta}}}})
+    usage = {{"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 3}}
+    out({{"type": "result", "subtype": "success", "is_error": False, "result": "", "usage": usage}})
+"""
+
+
+def fake_claude(tmp_path, replies):
+    (tmp_path / "replies.json").write_text(json.dumps(replies), encoding="utf-8")
+    log = tmp_path / "claude-in.jsonl"
+    exe = tmp_path / "claude"
+    exe.write_text(
+        FAKE_CLAUDE.format(python=sys.executable, replies=str(tmp_path / "replies.json"), log=str(log)),
+        encoding="utf-8",
+    )
+    exe.chmod(0o755)
+    return str(exe), log
+
+
+def sent(log, kind="user"):
+    if not log.exists():
+        return []
+    return [m for m in map(json.loads, log.read_text(encoding="utf-8").splitlines()) if m["type"] == kind]
+
+
+def text_of(msg):
+    return "".join(c.get("text", "") for c in msg["message"]["content"] if c["type"] == "text")
+
+
+class FakeASR:
+    def __init__(self):
+        self.out: asyncio.Queue = asyncio.Queue()
+        self.config = None
+        self.audio = 0
+        self.ended = False
+
+    async def handler(self, ws):
+        self.config = json.loads(await ws.recv())
+        await ws.send(json.dumps({"type": "ready"}))
+
+        async def pump():
+            while True:
+                await ws.send(json.dumps(await self.out.get()))
+
+        t = asyncio.create_task(pump())
+        try:
+            async for m in ws:
+                if isinstance(m, bytes):
+                    self.audio += len(m)
+                elif m == "end":
+                    self.ended = True
+        except ConnectionClosed:
+            pass
+        finally:
+            t.cancel()
+
+    def say(self, kind, n, text):
+        self.out.put_nowait({"type": kind, "utterance": n, "text": text})
+
+
+@asynccontextmanager
+async def rig(tmp_path, replies):
+    exe, log = fake_claude(tmp_path, replies)
+    asr = FakeASR()
+    async with serve(asr.handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        b = ClaudeCliLiveBackend("sonnet", claude=exe, asr=f"ws://127.0.0.1:{port}/v1/live")
+        await b.connect("You are Freefall Live.", TOOLS)
+        try:
+            yield b, asr, log
+        finally:
+            await b.close()
+
+
+async def take(b, until, timeout=10):
+    got = []
+    async with asyncio.timeout(timeout):
+        while True:
+            ev = await b.q.get()
+            got.append(ev)
+            if until(ev):
+                return got
+
+
+def frame():
+    return Frame(b"\xff\xd8fake", 10, 10, 0.0)
+
+
+ACT = 'CALL {"name": "act", "args": {"lines": ["press cmd+t"]}}\n'
+
+
+def test_utterance_to_tool_call_then_results_turn_with_frame(tmp_path):
+    async def run():
+        async with rig(tmp_path, [{"parts": ["กำลังเปิดแท็บ\n" + ACT]}, {"parts": ["เสร็จแล้ว"]}]) as (b, asr, log):
+            assert asr.config == {"lang": "th-mix", "end_silence_ms": 700}
+            await b.send_audio(b"\0\0" * 2400, 24_000)  # 0.1 s at 24 kHz -> 16 kHz
+            await b.send_frame(frame())
+            asr.say("partial", 1, "เปิด")
+            asr.say("partial", 1, "เปิดแท็บ")
+            asr.say("final", 1, "เปิดแท็บใหม่")
+            evs = await take(b, lambda e: e.kind == "tool_call")
+            kinds = [(e.kind, e.text, e.final, e.active) for e in evs if e.kind not in ("tool_call",)]
+            assert kinds[:5] == [
+                ("activity", "", False, True),
+                ("transcript_in", "เปิด", False, False),
+                ("transcript_in", "แท็บ", False, False),
+                ("transcript_in", "เปิดแท็บใหม่", True, False),
+                ("activity", "", False, False),
+            ]
+            assert ("transcript_out", "กำลังเปิดแท็บ", False, False) in kinds
+            call = evs[-1]
+            assert (call.call_id, call.name, call.args) == ("cc_1", "act", {"lines": ["press cmd+t"]})
+            first = sent(log)[0]
+            assert [c["type"] for c in first["message"]["content"]] == ["image", "text"]
+            assert text_of(first) == "เปิดแท็บใหม่" and b.frames_sent == 1
+
+            await b.send_frame(frame())
+            await b.send_tool_result("cc_1", "act", {"ok": True})
+            evs = await take(b, lambda e: e.kind == "turn_complete")
+            assert any(e.kind == "transcript_out" and e.text == "เสร็จแล้ว" for e in evs)
+            assert [e.usage.in_text for e in evs if e.kind == "usage"][-1] == 15
+            second = sent(log)[1]
+            assert second["message"]["content"][0]["type"] == "image" and b.frames_sent == 2
+            assert "Results of your calls" in text_of(second) and '"call_id": "cc_1"' in text_of(second)
+            assert asr.audio == 3200
+
+    asyncio.run(run())
+
+
+def test_an_unchanged_screen_is_never_sent_twice(tmp_path):
+    async def run():
+        async with rig(tmp_path, [{"parts": ["a"]}, {"parts": ["b"]}, {"parts": ["c"]}]) as (b, asr, log):
+            await b.send_frame(frame())
+            for n, words in enumerate(["หนึ่ง", "สอง"], 1):
+                asr.say("final", n, words)
+                await take(b, lambda e: e.kind == "turn_complete")
+            await b.send_frame(frame())
+            asr.say("final", 3, "สาม")
+            await take(b, lambda e: e.kind == "turn_complete")
+            images = [[c["type"] for c in m["message"]["content"]].count("image") for m in sent(log)]
+            assert images == [1, 0, 1] and b.frames_sent == 2
+            assert text_of(sent(log)[1]) == "สอง\n\n(screen unchanged since the last image)"
+
+    asyncio.run(run())
+
+
+def test_invalid_calls_never_run_and_errors_go_back(tmp_path):
+    replies = [
+        {
+            "parts": [
+                'CALL {"name": "act", "args": \nCALL {"name": "rm", "args": {}}\nCALL {"name": "act", "args": []}\n'
+            ]
+        },
+        {"parts": ["ok"]},
+    ]
+
+    async def run():
+        async with rig(tmp_path, replies) as (b, asr, log):
+            asr.say("final", 1, "ลบไฟล์")
+            evs = await take(b, lambda e: e.kind == "turn_complete")
+            assert not [e for e in evs if e.kind == "tool_call"]
+            back = text_of(sent(log)[1])
+            assert "not valid JSON" in back and "unknown tool 'rm'" in back and "args must be a JSON object" in back
+
+    asyncio.run(run())
+
+
+def test_barge_in_cancels_open_calls_and_drops_the_stale_turn(tmp_path):
+    replies = [{"parts": [ACT, 1.0, 'CALL {"name": "say", "args": {"text": "late"}}\n']}, {"parts": ["โอเค"]}]
+
+    async def run():
+        async with rig(tmp_path, replies) as (b, asr, log):
+            asr.say("final", 1, "เปิดแท็บ")
+            await take(b, lambda e: e.kind == "tool_call")
+            asr.say("partial", 2, "หยุด")
+            evs = await take(b, lambda e: e.kind == "tool_cancel")
+            assert "interrupted" in [e.kind for e in evs]
+            assert evs[-1].args == {"ids": ["cc_1"]}
+            asr.say("final", 2, "หยุดก่อน")
+            evs = await take(b, lambda e: e.kind == "turn_complete")
+            assert not [e for e in evs if e.kind == "tool_call"]  # the stale say never runs
+            await b.send_tool_result("cc_1", "act", {"ok": False})  # cancelled: ignored
+            users = sent(log)
+            assert [text_of(m) for m in users] == ["เปิดแท็บ", "หยุดก่อน"]
+            assert sent(log, "control_request")[0]["request"] == {"subtype": "interrupt"}
+
+    asyncio.run(run())
+
+
+def test_cli_crash_reports_error_and_closes(tmp_path):
+    async def run():
+        async with rig(tmp_path, [{"crash": True}]) as (b, asr, log):
+            asr.say("final", 1, "สวัสดี")
+            evs = await take(b, lambda e: e.kind == "closed")
+            assert ("error", "the Claude CLI stopped") in [(e.kind, e.text) for e in evs]
+            assert asr.ended
+
+    asyncio.run(run())
+
+
+def test_partial_suffixes_rewrites_and_fillers():
+    async def run():
+        b = ClaudeCliLiveBackend(claude=None)
+        for kind, text in [("partial", "ab"), ("partial", "abc"), ("partial", "aXc"), ("final", "อืม")]:
+            await b._on_asr({"type": kind, "utterance": 7, "text": text})
+        got = []
+        while not b.q.empty():
+            e = b.q.get_nowait()
+            got.append((e.kind, e.text, e.final))
+        assert got == [
+            ("activity", "", False),
+            ("transcript_in", "ab", False),
+            ("transcript_in", "c", False),  # the rewrite "aXc" is skipped
+            ("transcript_in", "อืม", True),
+            ("activity", "", False),
+        ]
+        assert not b._busy and b._queued is None  # a filler starts no Claude turn
+
+    asyncio.run(run())
+
+
+def test_asr_must_be_loopback(tmp_path):
+    exe, _ = fake_claude(tmp_path, [])
+    for url in (
+        "ws://192.168.1.5:18090/v1/live",
+        "ws://localhost:18090/v1/live",
+        "http://127.0.0.1:1/x",
+        "ws://u:p@127.0.0.1:1/",
+    ):
+        with pytest.raises(ProviderError):
+            asr_url(url)
+    b = ClaudeCliLiveBackend(claude=exe, asr="ws://10.0.0.1:18090/v1/live")
+    with pytest.raises(ProviderError, match="127.0.0.1"):
+        asyncio.run(b.connect("s", TOOLS))
+    assert asr_url("ws://[::1]:18090/v1/live") and asr_lang("") == "th-mix" and asr_lang("th-TH") == "th-TH"
+
+
+def test_finds_trusted_claude_and_trims_env(tmp_path):
+    exe, _ = fake_claude(tmp_path, [])
+    assert find_claude(SimpleNamespace(claude_bin=exe), env={}, home=tmp_path) == exe
+    assert find_claude(SimpleNamespace(claude_bin="claude"), env={}, home=tmp_path) is None
+    env = claude_env(
+        exe,
+        env={"HOME": "/h", "ANTHROPIC_API_KEY": "k", "OPENAI_API_KEY": "k", "ANTHROPIC_BASE_URL": "http://127.0.0.1:9"},
+    )
+    assert not [k for k in env if k.endswith("_API_KEY")] and env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9"
+    b = make_backend("claude-cli:", Config(claude_bin=exe))
+    assert isinstance(b, ClaudeCliLiveBackend) and b.name == "claude-cli:sonnet" and b.claude == exe
+    assert b.audio_rate == 16_000 and b.max_fps == 1.0 and not b.prefers_crops

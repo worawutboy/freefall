@@ -52,6 +52,13 @@ import Testing
             == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
     }
 
+    @Test func claudeCliNeedsNoKeyAndNamesAnthropic() {
+        #expect(LiveProviders.forApp("claude-cli:sonnet") == "claude-cli:sonnet")
+        // The user's signed-in Claude CLI: no Keychain key for Live.
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "claude-cli:sonnet") == ["OPENAI_API_KEY"])
+        #expect(Disclosure.recipients(provider: "Demo", liveProvider: "claude-cli:sonnet", openAIKey: false).contains("Anthropic"))
+    }
+
     @Test func readsTheSpeechModelTool() {
         let s = LocalSpeechModel.status(line: "whisper:turbo missing")
         #expect(s?.id == "whisper:turbo" && s?.state == .missing)
