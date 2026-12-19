@@ -879,6 +879,8 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
+                if self.live is not None:  # the client stopped and let go of held input; the act says so
+                    self.live.user_took_over(d.get("scope", ""), d.get("released") or [])
                 await self.stop()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
@@ -1007,6 +1009,11 @@ class Session:
         """Frames show only the target app's windows (Private mode)."""
         return bool(self.target_app) and self.capture_mode == "app" and not self.local
 
+    @property
+    def private_drive(self):
+        """Drive bound to one app (Private mode): system-wide shortcuts are refused."""
+        return self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app)
+
     def pointer(self):
         """The pointer lane, only for a remote client capturing one target app
         (Private mode). Screen capture and local sessions never get one.
@@ -1021,19 +1028,27 @@ class Session:
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
         cfg = self.cfg
+        # Two deciders: the safety gate always keeps `decider`; the brain's own
+        # checks (step_done, the AX choice) use `live_checker` when it is set.
+        check_spec = decider or cfg.live_checker or cfg.decider
         if model is None:
             decision = get_decider(decider or cfg.decider, cfg)
+            check = get_decider(check_spec, cfg) if check_spec != (decider or cfg.decider) else decision
         else:
             try:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
+            try:
+                check = get_decider(check_spec, cfg) if check_spec != (decider or cfg.decider) else decision
+            except Exception:
+                check = decision
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
-            decider=decision,
+            decider=check,
             ring=self.ring,
             executor=sink,
             clock=self.clock,
@@ -1059,7 +1074,7 @@ class Session:
                 platform=self.platform,
                 app_client=not self.local,
                 background=self.mode == "background",
-                private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
+                private_drive=self.private_drive,
                 # Drawing is a client feature: only a client that says it
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,

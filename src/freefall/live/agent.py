@@ -27,7 +27,7 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop, spoken_answer
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import MUTATING, POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
@@ -39,14 +39,15 @@ LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
-- act(lines): run Freefall command lines in order, one per item:
+- act(lines, expect): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   Inside @"..." write the exact text or label you see on the element (@"ไฟล์สำหรับ DPO รีวิว", @"Send"), not where it is or what colour it is. Only for an element with no text (an icon) describe it briefly (@"Safari icon in the Dock"). A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
   To open or switch to an app or a folder, write open "Name" (open "Safari", open "Downloads"): fastest, and it works in every mode.
-  If open "Name" fails, try the closest names it returns first. If none fits and the mode is Drive, search instead of asking the user: {"press cmd+space (Spotlight)" if sys.platform != "win32" else "press win (Start)"}, type the name the user said, check the first result with find or check, then press return.
-  To go to a website, write open "https://facebook.com" (it opens in the default browser): no address bar typing and no Return, which asks the user first. Spotlight, Launchpad, the Dock and other system-wide shortcuts work only in Drive mode (the real mouse and keyboard).
+  If open "Name" fails, try the closest names it returns first; then do what the current mode allows.
+  To go to a website, write open "https://facebook.com" (it opens in the default browser): no address bar typing and no Return, which asks the user first. Spotlight, Launchpad, the Dock and other system-wide shortcuts work only when the current mode says so.
+  expect: the state that must hold if the lines worked ("Safari is the frontmost app", "the message box is empty and the message shows in the thread"). Give it for every step whose success matters. The result says verified true, false or null (could not tell). Never say a step is done unless verified is true or the new screenshot plainly shows it. If verified is false, look again and try another way, not the same call.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -60,16 +61,27 @@ Sending, deleting, paying and signing in wait for the user's confirmation on scr
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
+SEARCH = "press cmd+space (Spotlight)" if sys.platform != "win32" else "press win (Start)"
 MODE_LINES = {
-    "drive": "Drive: the real mouse and keyboard, so system-wide shortcuts work.",
+    "drive": (
+        'Drive: the real mouse and keyboard, so system-wide shortcuts work. If open "Name" finds nothing '
+        f"that fits, search instead of asking the user: {SEARCH}, type the name the user said, check the first "
+        "result with find or check, then press return."
+    ),
+    "private-drive": (
+        "Private Drive: the real mouse and keyboard, in the shared app only. System-wide shortcuts, "
+        'Spotlight, Launchpad and the Dock are refused: switch apps only with open "Name".'
+    ),
     "background": "Background: input goes to the shared app only; system-wide shortcuts do not work.",
     "dry-run": "Dry-run: actions are checked but not performed.",
     "guide": "Guide: you show where on screen and never act.",
 }
 
 
-def mode_line(mode: str) -> str:
-    return "Current mode: " + MODE_LINES.get(mode, mode)
+def mode_line(mode: str, private_drive: bool = False) -> str:
+    """The mode as the model must hear it, from the effective state (Drive bound to one app is Private Drive)."""
+    key = "private-drive" if mode == "drive" and private_drive else mode
+    return "Current mode: " + MODE_LINES.get(key, key)
 
 
 ACT_LINE_LIMIT = 12
@@ -79,7 +91,17 @@ OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
 PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 SCREEN_NAMES_TIMEOUT_S = 0.4  # element names with a frame: skipped when AX is slower
+# After an act: the screen counts as settled when no newer frame came for
+# SETTLE_QUIET_S after the first changed one, all within SETTLE_MAX_S.
+SETTLE_MAX_S = 2.0
+SETTLE_QUIET_S = 0.3
+VERIFY_TIMEOUT_S = 8.0
+VERIFY_YES, VERIFY_NO = 0.6, 0.4  # checker probability bands; between them verified stays null
 BARGED_IN = "stopped: the user started talking over you"
+TOOK_OVER = {
+    "escape": "stopped: the user pressed Esc twice",
+    "user-input": "stopped: the user took over the mouse or keyboard",
+}
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 
 TOOLS = [
@@ -93,7 +115,11 @@ TOOLS = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": f"One command per item, at most {ACT_LINE_LIMIT} per call.",
-                }
+                },
+                "expect": {
+                    "type": "string",
+                    "description": "The state that must hold if the lines worked; checked on the settled screen.",
+                },
             },
             "required": ["lines"],
         },
@@ -234,6 +260,21 @@ def _trailing_group(text: str) -> str | None:
     return None
 
 
+def opened_app(lines) -> str | None:
+    """The app a batch of only `open "App"` lines (no URL) brings to the front, else None."""
+    name = None
+    for line in lines:
+        p = parse_line(str(line).strip())
+        if not isinstance(p, Command):
+            continue
+        if p.verb in MUTATING:
+            text = str(p.args.get("text") or "")
+            if p.verb != "open" or "://" in text or not text:
+                return None
+            name = text
+    return name
+
+
 def act_denied(status: str) -> bool:
     """True when one `act` or `draw` result says the safety gate or the user
     denied that line: a bare `denied: ...` or the brain's trailing
@@ -341,6 +382,10 @@ class LiveAgent:
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
         self.mode_told = ""
+        self.settle_s = SETTLE_MAX_S
+        self._used: list[Found] = []  # targets the running act batch resolved (memory learns them once verified)
+        self._partial: dict[asyncio.Task, list[str]] = {}  # lines a cancelled act had run
+        self._took_over: dict[str, dict] = {}  # call id -> the takeover that stopped it
 
     async def _screen_names(self) -> str:
         if self.resolver.ax_query is None:
@@ -349,9 +394,20 @@ class LiveAgent:
             return screen_names(await self.resolver.ax_query())
 
     # ---------------------------------------------------------------- lifecycle
+    def mode_text(self) -> str:
+        """The session's current mode for the model (the session must have one)."""
+        return mode_line(self.s.mode, getattr(self.s, "private_drive", False) is True)
+
     async def start(self) -> None:
-        self.mode_told = getattr(self.s, "mode", "")  # (a test double may have none)
-        await self.backend.connect(LIVE_PROMPT + ("\n\n" + mode_line(self.mode_told) if self.mode_told else ""), TOOLS)
+        self.mode_told = self.mode_text()
+        if hasattr(self.backend, "mode_text"):
+            # claude-cli: the mode rides in the first turn of every CLI session,
+            # read from the session then; a restart reuses the system prompt.
+            self.backend.mode_text = self.mode_text
+            system = LIVE_PROMPT
+        else:
+            system = LIVE_PROMPT + "\n\n" + self.mode_told
+        await self.backend.connect(system, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -370,17 +426,25 @@ class LiveAgent:
         await self.backend.close()
 
     def mode_changed(self, mode: str) -> None:
-        """The session's mode changed: tell the model once, as text."""
-        if self.closed or mode == self.mode_told:
+        """The session's mode changed: tell the model once, as a silent note."""
+        text = mode_line(mode, getattr(self.s, "private_drive", False) is True)
+        if self.closed or text == self.mode_told:
             return
-        self.mode_told = mode
-        note = f"[Freefall note] Mode is now {mode}. {mode_line(mode)}"
+        self.mode_told = text
         if hasattr(self.backend, "add_note"):  # rides on the next turn, answers nothing by itself
-            self.backend.add_note(note)
+            self.backend.add_note(f"[Freefall note] Mode is now {mode}. {text}")
             return
-        t = asyncio.create_task(self.backend.send_text(note))
-        self.tasks.add(t)
-        t.add_done_callback(self.tasks.discard)
+        # ponytail: a realtime model gets no note: a standalone text turn makes it speak or act
+        # by itself. Its prompt keeps the start mode; the gate still follows the current one.
+        self.trace.append({"t": round(self.s.clock.now(), 3), "mode_not_told": mode})
+
+    def user_took_over(self, scope: str, released: list) -> None:
+        """The client stopped on the user's input (computer.input.nack) and let
+        go of held keys and buttons: the running act calls answer that."""
+        why = {"why": TOOK_OVER.get(scope, "stopped by the user"), "released": [str(k) for k in released][:8]}
+        for cid, task in self._tool_tasks.items():
+            if not task.done():
+                self._took_over[cid] = why
 
     def cancel_tools(self) -> list[asyncio.Task]:
         """Cancel the running tool calls and return them, so a caller can wait
@@ -631,12 +695,19 @@ class LiveAgent:
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
+            ran = self._partial.pop(asyncio.current_task(), None)
+            took = self._took_over.pop(ev.call_id, None)
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)
                 raise
             barged = ev.call_id in self._barged
             self._barged.discard(ev.call_id)
             result = {"ok": False, "error": BARGED_IN if barged else "stopped by the user"}
+            if took is not None:
+                result = {"ok": False, "error": took["why"], "interrupted_by_user": True, "released": took["released"]}
+                result["done"] = ran or []  # what ran before the takeover; the rest did not
+            elif ran:
+                result["done"] = ran
             await self._reply(ev, result)
             raise
         except TypeError as exc:
@@ -700,6 +771,7 @@ class LiveAgent:
                     if f is None:
                         return None, f"could not find {desc!r} on screen"
                     self._ref(f)
+                    self._used.append(f)
                     if f.element:
                         # Only a target found just now: an older @tN ref
                         # may name what is no longer at its point.
@@ -708,6 +780,7 @@ class LiveAgent:
                     f = self.refs.get(m.group(3))
                     if f is None:
                         return None, f"unknown ref {m.group(3)}"
+                    self._used.append(f)
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -732,7 +805,9 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
-    async def tool_act(self, lines: list[str] | str = ()) -> dict:
+    async def tool_act(self, lines: list[str] | str = (), expect: str = "") -> dict:
+        if not isinstance(expect, str):
+            return {"ok": False, "error": "expect must be text"}
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -744,7 +819,16 @@ class LiveAgent:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
         done: list[str] = []
+        try:
+            return await self._act(batch, done, expect.strip()[:300])
+        except asyncio.CancelledError:
+            self._partial[asyncio.current_task()] = list(done)
+            raise
+
+    async def _act(self, batch: tuple, done: list[str], expect: str) -> dict:
         denials = self.denials
+        sent_t: float | None = None  # session clock when the last mutating line went out
+        self._used = []
         async with self.act_lock:
             if self.denials != denials:
                 return {"ok": False, "done": done, "error": QUEUED_AFTER_DENY}
@@ -763,6 +847,9 @@ class LiveAgent:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    p = parse_line(resolved)
+                    if isinstance(p, Command) and p.verb in MUTATING:
+                        sent_t = self.s.clock.now()
                     out = await self.s.live_act([resolved], at=self.found_now)
                     status = out[-1] if out else "no result"
                     done.append(status)
@@ -771,7 +858,80 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
-        return {"ok": True, "done": done}
+        used, self._used = self._used, []
+        result: dict[str, Any] = {"ok": True, "done": done}
+        if sent_t is None:
+            return result
+        result["verified"] = None
+        # ponytail: realtime models watch the video, so without `expect` they skip the settle wait.
+        if not (expect or getattr(self.backend, "results_frame", False)):
+            return result
+        frame = await self._settle(sent_t)
+        result["screen_changed"] = frame is not None
+        if frame is not None and getattr(self.backend, "results_frame", False):
+            await self.backend.send_frame(frame)  # the results turn shows the screen after the act
+        verified, p, via = await self._verify(expect, batch, frame)
+        result["verified"] = verified
+        if p is not None:
+            result["verified_p"] = p
+        if via:
+            result["verified_by"] = via
+        if verified is True and self.resolver is not None:
+            for f in used:
+                self.resolver.confirm(f)
+        return result
+
+    async def _settle(self, t: float) -> Frame | None:
+        """The screen after an action: the first changed frame captured after
+        `t`, then the newest once no newer one came for SETTLE_QUIET_S, all
+        within settle_s. None: the screen did not change in time."""
+        ring = self.s.ring
+        loop = asyncio.get_running_loop()
+        end = loop.time() + self.settle_s
+        f = await ring.wait_for(lambda f: f.changed and f.t > t and not self.frame_held(f), timeout=self.settle_s)
+        while f is not None and (left := end - loop.time()) > 0:
+            nxt = await ring.wait_for(
+                lambda g, seq=f.seq: g.seq > seq and not self.frame_held(g), timeout=min(SETTLE_QUIET_S, left)
+            )
+            if nxt is None:
+                break
+            f = nxt
+        return f
+
+    def _frontmost(self, app: str) -> bool:
+        state = getattr(self.s, "state", None) or {}
+        name = app.strip().casefold()
+        front = str(state.get("frontmost_app") or "").strip().casefold()
+        bundle = str(state.get("frontmost_bundle") or "").strip().casefold()
+        return bool(name) and (front == name or bundle.rsplit(".", 1)[-1] == name)
+
+    async def _verify(self, expect: str, batch: tuple, frame: Frame | None) -> tuple[bool | None, float | None, str]:
+        """(verified, probability, how). A deterministic check first (open
+        "App": that app is in front, no model call); then the Live checker on
+        the settled frame plus the element names. Never true by default: no
+        expect, no frame, the offline heuristic, a timeout or an unsure answer
+        all leave it None."""
+        if (app := opened_app(batch)) and self._frontmost(app):
+            return True, None, "frontmost app"
+        if not expect or frame is None or self.decider is None or getattr(self.decider, "name", "") == "local":
+            return None, None, ""
+        names = ""
+        try:
+            names = await self._screen_names()
+        except Exception:  # no AX or too slow: the image alone still answers
+            pass
+        q = Question(name="expect", kind="predicate", instructions=f"Does the screen now show this: {expect}")
+        try:
+            async with asyncio.timeout(VERIFY_TIMEOUT_S):
+                answers = await self.decider.decide([q], text=names, images=[frame])
+        except Exception:
+            return None, None, ""
+        self.metrics.decisions += 1
+        p = answers[0].probability if answers else None
+        if p is None:
+            return None, None, ""
+        verdict = True if p >= VERIFY_YES else False if p <= VERIFY_NO else None
+        return verdict, round(p, 2), getattr(self.decider, "name", "checker")
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's

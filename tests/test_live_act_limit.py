@@ -65,7 +65,8 @@ def test_a_batch_at_the_limit_runs_every_line(multiline):
     agent, act, turns, _resolve = recording_agent()
     lines = ["press tab"] * ACT_LINE_LIMIT
     result = asyncio.run(agent.tool_act("\n\n".join(lines) if multiline else lines))
-    assert result == {"ok": True, "done": ["press tab (ok)"] * ACT_LINE_LIMIT}
+    # press is a mutating line: verified is null (no expect), never true by default
+    assert result == {"ok": True, "done": ["press tab (ok)"] * ACT_LINE_LIMIT, "verified": None}
     assert act.await_count == ACT_LINE_LIMIT
     assert turns == ["taken"]
 

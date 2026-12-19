@@ -848,6 +848,7 @@ def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
         agent.act_lock = asyncio.Lock()
         agent.denials = 0
         agent.last_act_t = None
+        agent.backend = FakeLiveBackend()
         seen = []
 
         async def live_act(lines, at=None):
@@ -875,6 +876,7 @@ def test_tool_act_does_not_stop_after_typing_those_words():
         agent.act_lock = asyncio.Lock()
         agent.denials = 0
         agent.last_act_t = None
+        agent.backend = FakeLiveBackend()
         seen = []
 
         async def live_act(lines, at=None):
@@ -1477,19 +1479,15 @@ def test_live_is_told_the_mode_at_start_and_when_it_changes(monkeypatch):
         s.mode = "drive"
         await s.live_start()
         try:
-            assert (
-                prompts[0]
-                .rstrip()
-                .endswith("Current mode: Drive: the real mouse and keyboard, so system-wide shortcuts work.")
-            )
+            assert "Current mode: Drive: the real mouse and keyboard, so system-wide shortcuts work." in prompts[0]
             s.live.backend.send_text = AsyncMock()
             s.mode = "drive"  # no change: no note
             s.mode = "background"
             s.mode = "background"
             await asyncio.sleep(0)
-            s.live.backend.send_text.assert_awaited_once()
-            note = s.live.backend.send_text.await_args.args[0]
-            assert note.startswith("[Freefall note] Mode is now background.") and "Background:" in note
+            # A realtime model gets no standalone turn for it (it would speak or act by itself).
+            s.live.backend.send_text.assert_not_awaited()
+            assert [t["mode_not_told"] for t in s.live.trace if "mode_not_told" in t] == ["background"]
         finally:
             await s.close()
 
@@ -1497,10 +1495,12 @@ def test_live_is_told_the_mode_at_start_and_when_it_changes(monkeypatch):
 
 
 def test_the_live_prompt_sends_a_failed_open_to_the_closest_names_then_spotlight():
-    from freefall.live.agent import LIVE_PROMPT
+    from freefall.live.agent import LIVE_PROMPT, SEARCH, mode_line
 
-    assert 'If open "Name" fails, try the closest names it returns first.' in LIVE_PROMPT
-    assert "the mode is Drive" in LIVE_PROMPT and "instead of asking the user" in LIVE_PROMPT
+    assert 'If open "Name" fails, try the closest names it returns first' in LIVE_PROMPT
+    # The Spotlight fallback is part of the Drive mode text, not the fixed prompt (Private Drive refuses it).
+    assert SEARCH not in LIVE_PROMPT
+    assert "instead of asking the user" in mode_line("drive") and SEARCH in mode_line("drive")
 
 
 def test_return_in_a_search_field_does_not_ask_but_unknown_or_plain_fields_do():

@@ -444,6 +444,7 @@ def _duplex_agent(model="gemini-live-duplex-1"):
     s = SimpleNamespace(
         ring=FrameRing(),
         clock=SessionClock(),
+        mode="drive",
         live=None,
         emit=AsyncMock(),
         emit_media=AsyncMock(),
