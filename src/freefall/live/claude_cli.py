@@ -31,7 +31,7 @@ import time
 import wave
 from collections import deque
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import connect as ws_connect
@@ -241,6 +241,8 @@ class ClaudeCliLiveBackend:
         # Speech then keeps the call (the user may be saying yes or no to it,
         # Session.voice_answer); the utterance is the next turn after its result.
         self.keep_calls: Callable[[], bool] = lambda: False
+        # Set by LiveAgent: the names of what is on screen (screen_map.screen_names), sent with each new frame.
+        self.screen_names: Callable[[], Awaitable[str]] | None = None
         self._results: list[dict] = []  # sent with the next turn
         self._queued: str | None = None  # newest utterance waiting for the turn to end
         # Session restart: the CLI keeps every turn (and image) in its history.
@@ -421,6 +423,12 @@ class ClaudeCliLiveBackend:
             content.append({"type": "image", "source": {"type": "base64", "media_type": f.mime, "data": f.b64()}})
             self._last_frame = f
             self.frames_sent += new is not None
+            if new is not None and self.screen_names is not None:
+                try:
+                    if names := await self.screen_names():
+                        parts.append(names)
+                except Exception:  # timeout or a client with no AX: the image alone still works
+                    pass
         elif self.frames_sent:
             parts.append("(screen unchanged since the last image)")
         content.append({"type": "text", "text": "\n\n".join(parts) or "(no screenshot yet)"})

@@ -1469,6 +1469,7 @@ class Session:
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
     async def live_start(self, provider=None, speak=False):
+        from ..live.screen_map import TargetMemory
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, live_keeps_voice_off_cloud, make_backend
 
         if self.live is not None or self.guard_tripped():
@@ -1525,7 +1526,23 @@ class Session:
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
+                memory = (
+                    TargetMemory.in_data_dir(cfg.data_dir)
+                    if getattr(cfg, "live_target_memory", True) and getattr(cfg, "data_dir", "")
+                    else None
+                )
+                resolver = Resolver(
+                    ax,
+                    grounder,
+                    self.ring.newest,
+                    chooser=decider,
+                    elements=elements,
+                    ring=self.ring,
+                    memory=memory,
+                    app=lambda: (
+                        self.target_app or self.state.get("frontmost_bundle") or self.state.get("frontmost_app")
+                    ),
+                )
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break

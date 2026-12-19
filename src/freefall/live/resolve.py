@@ -19,10 +19,11 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..capture.ring import FrameRing
-from ..commands import POINTER, Command, parse_line
+from ..commands import POINTER, Command, element_name, parse_line
 from ..elements import ElementStore, ElementTable, gate_element
 from ..providers.base import Message
 from ..types import Frame
+from .screen_map import TargetMemory, norm_description
 
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
 BUTTON_ROLES = {
@@ -268,15 +269,19 @@ class Resolver:
         *,
         elements: ElementStore | None = None,
         ring: FrameRing | None = None,
+        memory: TargetMemory | None = None,
+        app: Callable[[], str | None] | None = None,
     ):
         self.ax_query = ax_query
+        self.memory = memory  # descriptions already resolved by AX, per app
+        self.app = app
         self.elements = elements
         self.ring = ring  # a changed frame wakes a pending AX retry
         self.grounder = grounder
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
-        self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
+        self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0, "memory": 0}
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
         return Found(
@@ -289,6 +294,36 @@ class Resolver:
             c.get("role", ""),
             gate_element(c),
         )
+
+    def _app(self) -> str:
+        return (self.app() if self.app is not None else "") or ""
+
+    def _recall(self, target: str, cands: list[dict]) -> dict | None:
+        """The element this app's memory says `target` meant, if it is still
+        on screen under the same role and label (exact: match_ax words are
+        ASCII only, so a Thai label never matches through it)."""
+        if self.memory is None or not (app := self._app()) or not (hit := self.memory.get(app, target)):
+            return None
+        role, label = hit
+        same = [
+            c
+            for c in cands
+            if c.get("role") == role and element_name(c) == label and c.get("w", 0) > 0 and c.get("h", 0) > 0
+        ]
+        if not same:
+            return None  # stale: the normal tiers run and a success replaces the entry
+        return max(same, key=lambda c: (bool(c.get("layer")), -c.get("y", 0)))
+
+    def _learn(self, target: str, c: dict) -> None:
+        label = element_name(c)
+        if (
+            self.memory is None
+            or not (app := self._app())
+            or not label
+            or norm_description(label) == norm_description(target)
+        ):
+            return
+        self.memory.remember(app, target, str(c.get("role") or ""), label)
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:
         from ..decide.base import Question
@@ -363,10 +398,14 @@ class Resolver:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
+            if (c := self._recall(target, cands)) is not None:
+                self.stats["memory"] += 1
+                return self._found(c, "ax+memory", t0, 1.0)
             m = match_ax(target, cands)
             if m:
                 c, s = m
                 self.stats["ax"] += 1
+                self._learn(target, c)
                 return self._found(c, "ax", t0, s)
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
@@ -376,6 +415,7 @@ class Resolver:
             c = await self._choose(target, cands)
             if c is not None:
                 self.stats["ax_choice"] += 1
+                self._learn(target, c)
                 return self._found(c, "ax+choice", t0, 0.8)
         frame = self.frame()
         if self.grounder is not None and frame is not None:
