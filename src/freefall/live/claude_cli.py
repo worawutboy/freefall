@@ -19,10 +19,12 @@ error back as a tool result.
 from __future__ import annotations
 
 import asyncio
+import html
 import ipaddress
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -63,7 +65,8 @@ REPLY_PROTOCOL = """
 You cannot call functions directly. To use a tool, write one line that starts
 with CALL followed by a single JSON object on the same line, for example:
 CALL {"name": "act", "args": {"lines": ["press cmd+t"]}}
-Put each call on its own line. Every other line is text shown to the user.
+Put each call on its own line. Write tool calls only as CALL lines, never as
+XML or other markup. Every other line is text shown to the user.
 The results of your calls arrive in the next message as JSON. Each user
 message holds what the user said and the newest screenshot when the screen
 changed.
@@ -144,12 +147,38 @@ def tool_prompt(system: str, tools: Sequence[ToolSpec], speech_words: Sequence[s
     return "\n".join(lines) + "\n" + REPLY_PROTOCOL
 
 
+INVOKE_RE = re.compile(r'<invoke\s+name="([^"]*)"\s*>(.*?)</invoke>', re.DOTALL)
+PARAM_RE = re.compile(r'<parameter\s+name="([^"]*)"\s*>(.*?)</parameter>', re.DOTALL)
+STRAY_TAG_RE = re.compile(r"^\s*</?(function_calls|invoke|parameter)\b[^>]*>\s*$")
+MARKUP_MAX_CHARS, MARKUP_MAX_LINES = 8192, 40
+CUT_OFF = "tool-call markup was cut off; use CALL lines"
+
+
+def parse_invoke(body: str) -> dict:
+    """Args of one `<invoke>`: each parameter is JSON when it parses, else the raw string."""
+    args: dict = {}
+    for key, raw in PARAM_RE.findall(body):
+        for value in (raw, html.unescape(raw)):  # JSON as written, then with XML entities undone
+            try:
+                args[key] = json.loads(value)
+                break
+            except ValueError:
+                pass
+        else:
+            args[key] = html.unescape(raw)
+    return args
+
+
 def parse_call(line: str, tools: set[str]) -> tuple[str, dict] | str:
     """(name, args) for a valid CALL line, else the error to feed back."""
     try:
         obj = json.loads(line.strip()[4:].strip())
     except ValueError:
         return "not valid JSON; write CALL followed by one JSON object on one line"
+    return check_call(obj, tools)
+
+
+def check_call(obj: Any, tools: set[str]) -> tuple[str, dict] | str:
     if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
         return 'expected {"name": "<tool>", "args": {...}}'
     if obj["name"] not in tools:
@@ -205,6 +234,8 @@ class ClaudeCliLiveBackend:
         self._buf = ""  # text of the running turn not yet split into lines
         self._said = False
         self._calls = 0  # CALL lines in the running turn (valid or not)
+        self._blk: str | None = None  # `<invoke>` markup being collected (never shown)
+        self._dropping = False  # an oversized markup block is being skipped
         self._awaiting: dict[str, str] = {}  # call_id -> name, waiting for send_tool_result
         self._results: list[dict] = []  # sent with the next turn
         self._queued: str | None = None  # newest utterance waiting for the turn to end
@@ -343,6 +374,7 @@ class ClaudeCliLiveBackend:
 
     async def _send_turn(self, text: str) -> None:
         self._busy, self._stale, self._buf, self._said, self._calls = True, False, "", False, 0
+        self._blk, self._dropping = None, False
         if self._restart:
             await self._restart_cli()
             if self._closing:
@@ -384,23 +416,50 @@ class ClaudeCliLiveBackend:
     async def _line(self, line: str) -> None:
         if not line.strip():
             return
+        if self._dropping:
+            self._dropping = "</invoke>" not in line
+            return
+        if self._blk is not None or "<function_calls" in line or "<invoke" in line:
+            await self._markup(line)
+            return
+        if STRAY_TAG_RE.match(line):
+            return
         if line.strip().startswith("CALL"):
-            self._n += 1
-            self._calls += 1
-            cid = f"cc_{self._n}"
-            parsed = parse_call(line, self.tools)
-            if isinstance(parsed, str):
-                self._results.append(
-                    {"call_id": cid, "call": line.strip()[:200], "result": {"ok": False, "error": parsed}}
-                )
-                return
-            name, args = parsed
-            self._awaiting[cid] = name
-            await self.q.put(LiveEvent("tool_call", call_id=cid, name=name, args=args))
+            await self._call(parse_call(line, self.tools), line.strip()[:200])
             return
         await self.q.put(LiveEvent("transcript_out", text=("\n" if self._said else "") + line.rstrip()))
         self._hist.append("Assistant: " + line.strip()[:200])
         self._said = True
+
+    async def _call(self, parsed: tuple[str, dict] | str, echo: str) -> None:
+        self._n += 1
+        self._calls += 1
+        cid = f"cc_{self._n}"
+        if isinstance(parsed, str):
+            self._results.append({"call_id": cid, "call": echo, "result": {"ok": False, "error": parsed}})
+            return
+        name, args = parsed
+        self._awaiting[cid] = name
+        await self.q.put(LiveEvent("tool_call", call_id=cid, name=name, args=args))
+
+    async def _markup(self, line: str) -> None:
+        """`<invoke>` markup the model wrote instead of a CALL line: run it like one, never show it."""
+        blk = (self._blk or "") + line + "\n"
+        if len(blk) > MARKUP_MAX_CHARS or blk.count("\n") > MARKUP_MAX_LINES:
+            self._blk, self._dropping = None, "</invoke>" not in line
+            await self._call(CUT_OFF, blk[:200].strip())
+            return
+        while m := INVOKE_RE.search(blk):
+            name, body = m.group(1), m.group(2)
+            await self._call(check_call({"name": name, "args": parse_invoke(body)}, self.tools), m.group(0)[:200])
+            blk = blk[m.end() :]
+        self._blk = blk if "<invoke" in blk else None
+
+    async def _end_markup(self) -> None:
+        """The turn ended inside a markup block: drop it and tell the model."""
+        if self._blk is not None:  # (an oversized block already got its error)
+            await self._call(CUT_OFF, self._blk.strip()[:200])
+        self._blk, self._dropping = None, False
 
     async def _on_cli(self, msg: dict) -> None:
         kind = msg.get("type")
@@ -418,6 +477,7 @@ class ClaudeCliLiveBackend:
         elif kind == "result":
             if not self._stale:
                 await self._line(self._buf)
+                await self._end_markup()
                 if msg.get("is_error"):
                     await self.q.put(LiveEvent("error", text=f"Claude CLI: {str(msg.get('result') or 'error')[:200]}"))
             u = msg.get("usage") or {}

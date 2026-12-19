@@ -208,6 +208,102 @@ def test_invalid_calls_never_run_and_errors_go_back(tmp_path):
     asyncio.run(run())
 
 
+def _shown(evs):
+    return [e.text for e in evs if e.kind == "transcript_out"]
+
+
+def _calls(evs):
+    return [(e.name, e.args) for e in evs if e.kind == "tool_call"]
+
+
+INVOKE = (
+    "<function_calls>\n"
+    '<invoke name="act">\n'
+    '<parameter name="lines">["click @\\"search field\\"", "type \\"facebook\\""]</parameter>\n'
+    "</invoke>\n"
+    "</function_calls>\n"
+)
+
+
+def _markup_turn(tmp_path, part, second=""):
+    async def run():
+        async with rig(tmp_path, [{"parts": [part]}, {"parts": [second]}]) as (b, asr, log):
+            asr.say("final", 1, "เปิดเฟซบุ๊ก")
+            evs = await take(b, lambda e: e.kind in ("tool_call", "turn_complete"))
+            if evs[-1].kind == "tool_call":
+                await b.send_tool_result(evs[-1].call_id, evs[-1].name, {"ok": True})
+                evs += await take(b, lambda e: e.kind == "turn_complete")
+            return evs, [text_of(m) for m in sent(log)]
+
+    return asyncio.run(run())
+
+
+def test_multiline_invoke_block_runs_as_a_call_and_is_not_shown(tmp_path):
+    evs, _ = _markup_turn(tmp_path, "กำลังทำ\n" + INVOKE)
+    assert _calls(evs) == [("act", {"lines": ['click @"search field"', 'type "facebook"']})]
+    assert _shown(evs) == ["กำลังทำ"]
+
+
+def test_single_line_invoke_block(tmp_path):
+    one = '<function_calls><invoke name="act"><parameter name="lines">["press cmd+t"]</parameter></invoke></function_calls>\n'
+    evs, _ = _markup_turn(tmp_path, one)
+    assert _calls(evs) == [("act", {"lines": ["press cmd+t"]})] and not _shown(evs)
+
+
+def test_two_invokes_make_two_calls_in_order(tmp_path):
+    two = (
+        "<function_calls>\n"
+        '<invoke name="act"><parameter name="lines">["a"]</parameter></invoke>\n'
+        '<invoke name="act">\n<parameter name="lines">["b"]</parameter>\n</invoke>\n'
+        "</function_calls>\n"
+    )
+
+    async def run():
+        async with rig(tmp_path, [{"parts": [two]}, {"parts": ["ok"]}]) as (b, asr, log):
+            asr.say("final", 1, "สอง")
+            first = await take(b, lambda e: e.kind == "tool_call")
+            second = await take(b, lambda e: e.kind == "tool_call")
+            return [(e.call_id, e.args) for e in (first[-1], second[-1])], _shown(first + second)
+
+    got, shown = asyncio.run(run())
+    assert got == [("cc_1", {"lines": ["a"]}), ("cc_2", {"lines": ["b"]})] and not shown
+
+
+def test_invoke_parameters_are_json_when_they_parse_else_strings(tmp_path):
+    seen = {}
+
+    async def run():
+        async with rig(
+            tmp_path, [{"parts": ['<invoke name="say"><parameter name="text">hi &amp; bye</parameter></invoke>\n']}]
+        ) as (
+            b,
+            asr,
+            log,
+        ):
+            asr.say("final", 1, "x")
+            seen["say"] = (await take(b, lambda e: e.kind == "tool_call"))[-1].args
+
+    asyncio.run(run())
+    assert seen["say"] == {"text": "hi & bye"}
+
+
+def test_invoke_unknown_tool_goes_back_as_an_error(tmp_path):
+    evs, user = _markup_turn(tmp_path, '<invoke name="rm"><parameter name="x">1</parameter></invoke>\n')
+    assert not _calls(evs) and not _shown(evs)
+    assert "unknown tool 'rm'" in user[1]
+
+
+def test_invoke_cut_off_at_turn_end_is_dropped_with_an_error(tmp_path):
+    evs, user = _markup_turn(tmp_path, '<function_calls>\n<invoke name="act">\n<parameter name="lines">["a"')
+    assert not _calls(evs) and not _shown(evs)
+    assert "tool-call markup was cut off" in user[1]
+
+
+def test_stray_closing_tags_are_hidden_but_angle_brackets_in_text_show(tmp_path):
+    evs, _ = _markup_turn(tmp_path, "</invoke>\n</parameter>\nถ้า a < b ก็ใช่\n")
+    assert _shown(evs) == ["ถ้า a < b ก็ใช่"]
+
+
 def test_barge_in_cancels_open_calls_and_drops_the_stale_turn(tmp_path):
     replies = [{"parts": [ACT, 1.0, 'CALL {"name": "say", "args": {"text": "late"}}\n']}, {"parts": ["โอเค"]}]
 
