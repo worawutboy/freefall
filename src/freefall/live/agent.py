@@ -41,7 +41,7 @@ Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  Inside @"..." write the exact text or label you see on the element (@"ไฟล์สำหรับ DPO รีวิว", @"Send"), not where it is or what colour it is. Only for an element with no text (an icon) describe it briefly (@"Safari icon in the Dock"). A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
   To open or switch to an app or a folder, write open "Name" (open "Safari", open "Downloads"): fastest, and it works in every mode.
   To go to a website, write open "https://facebook.com" (it opens in the default browser): no address bar typing and no Return, which asks the user first. Spotlight, Launchpad, the Dock and other system-wide shortcuts work only in Drive mode (the real mouse and keyboard).

@@ -65,8 +65,9 @@ REPLY_PROTOCOL = """
 You cannot call functions directly. To use a tool, write one line that starts
 with CALL followed by a single JSON object on the same line, for example:
 CALL {"name": "act", "args": {"lines": ["press cmd+t"]}}
-Put each call on its own line. Write tool calls only as CALL lines, never as
-XML or other markup. Every other line is text shown to the user.
+Put each call on its own line. CALL lines are plain lines: never put them
+inside ``` code fences. Never repeat a call in the same reply. Write tool
+calls only as CALL lines, never as XML or other markup. Every other line is text shown to the user.
 The results of your calls arrive in the next message as JSON. Each user
 message holds what the user said and the newest screenshot when the screen
 changed.
@@ -150,6 +151,7 @@ def tool_prompt(system: str, tools: Sequence[ToolSpec], speech_words: Sequence[s
 INVOKE_RE = re.compile(r'<invoke\s+name="([^"]*)"\s*>(.*?)</invoke>', re.DOTALL)
 PARAM_RE = re.compile(r'<parameter\s+name="([^"]*)"\s*>(.*?)</parameter>', re.DOTALL)
 STRAY_TAG_RE = re.compile(r"^\s*</?(function_calls|invoke|parameter)\b[^>]*>\s*$")
+FENCE_RE = re.compile(r"^\s*```[\w+-]*\s*$")  # a line that is only a code fence: never spoken, never parsed
 MARKUP_MAX_CHARS, MARKUP_MAX_LINES = 8192, 40
 CUT_OFF = "tool-call markup was cut off; use CALL lines"
 
@@ -202,6 +204,7 @@ class ClaudeCliLiveBackend:
         asr: str = DEFAULT_ASR_URL,
         lang: str = "th-mix",
         end_silence_ms: int = 700,
+        effort: str = "high",
         base_url: str = "",
         max_context_tokens: int = 60_000,
         latency_ms: int = 560,
@@ -216,6 +219,7 @@ class ClaudeCliLiveBackend:
         self.asr = asr
         self.lang = lang
         self.end_silence_ms = end_silence_ms
+        self.effort = effort
         self.base_url = base_url
         self.q: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self.frames_sent = 0
@@ -234,6 +238,7 @@ class ClaudeCliLiveBackend:
         self._buf = ""  # text of the running turn not yet split into lines
         self._said = False
         self._calls = 0  # CALL lines in the running turn (valid or not)
+        self._sent: set[str] = set()  # name+args of the calls already sent in the running turn
         self._blk: str | None = None  # `<invoke>` markup being collected (never shown)
         self._dropping = False  # an oversized markup block is being skipped
         self._awaiting: dict[str, str] = {}  # call_id -> name, waiting for send_tool_result
@@ -318,6 +323,8 @@ class ClaudeCliLiveBackend:
             "--no-session-persistence",
             "--model",
             self.model,
+            "--effort",
+            self.effort,
             "--system-prompt",
             self._prompt,
         ]
@@ -392,6 +399,7 @@ class ClaudeCliLiveBackend:
     async def _send_turn(self, text: str) -> None:
         self._busy, self._stale, self._buf, self._said, self._calls = True, False, "", False, 0
         self._blk, self._dropping = None, False
+        self._sent = set()
         if self._restart:
             await self._restart_cli()
             if self._closing:
@@ -440,7 +448,7 @@ class ClaudeCliLiveBackend:
         if self._blk is not None or "<function_calls" in line or "<invoke" in line:
             await self._markup(line)
             return
-        if STRAY_TAG_RE.match(line):
+        if STRAY_TAG_RE.match(line) or FENCE_RE.match(line):
             return
         if line.strip().startswith("CALL"):
             await self._call(parse_call(line, self.tools), line.strip()[:200])
@@ -459,6 +467,11 @@ class ClaudeCliLiveBackend:
             self._results.append({"call_id": cid, "call": echo, "result": {"ok": False, "error": parsed}})
             return
         name, args = parsed
+        key = json.dumps([name, args], sort_keys=True, ensure_ascii=False, default=str)
+        if key in self._sent:  # the model repeated itself: a doubled click can undo itself
+            self._jlog("call_dup", id=cid, name=name, args=args)
+            return
+        self._sent.add(key)
         self._jlog("call", id=cid, name=name, args=args)
         self._awaiting[cid] = name
         await self.q.put(LiveEvent("tool_call", call_id=cid, name=name, args=args))
@@ -676,6 +689,7 @@ def create(model: str, config, silence_ms: int = 700, **kw) -> ClaudeCliLiveBack
         lang=asr_lang(getattr(config, "stt_language", "")),
         # ponytail: Thai needs a longer pause than live_silence_ms's 300 ms default; 700..3000 (server range).
         end_silence_ms=max(700, min(3000, int(silence_ms))),
+        effort=getattr(config, "live_effort", "high"),
         base_url=config.base_url_unchecked("claude-cli"),
         latency_ms=getattr(config, "asr_latency_ms", 560),
         speech_words=getattr(config, "speech_words", ()),

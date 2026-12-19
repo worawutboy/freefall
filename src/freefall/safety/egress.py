@@ -133,7 +133,7 @@ def _same(spec: str, allowed: str) -> bool:
 def configured(kind: str, cfg: Config) -> list[str]:
     """The specs the user chose for `kind`: provider, decider or live provider."""
     if kind == "decider":
-        return [cfg.decider, *cfg.allowed_deciders]
+        return [cfg.decider, cfg.live_checker, *cfg.allowed_deciders]
     if kind == "live provider":
         return [cfg.live_provider, *cfg.allowed_providers]
     return [cfg.provider, *cfg.allowed_providers]

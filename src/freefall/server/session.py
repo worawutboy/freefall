@@ -1502,8 +1502,10 @@ class Session:
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                # Live's check and AX chooser may use a stronger model than the offline-friendly gate decider.
+                checker = get_decider(cfg.live_checker, cfg) if cfg.live_checker else decider
+                resolver = Resolver(ax, grounder, self.ring.newest, chooser=checker, elements=elements, ring=self.ring)
+                agent = LiveAgent(self, backend, resolver, checker, speak=speak)
                 await agent.start()
                 break
             except Exception as exc:

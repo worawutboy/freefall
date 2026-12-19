@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import math
+from types import SimpleNamespace
 from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 
@@ -1427,3 +1428,32 @@ def test_local_voice_refuses_a_cloud_live_model_but_not_claude_cli(monkeypatch):
     assert asyncio.run(run("claude-cli:sonnet"))
     with pytest.raises(ValueError, match="live mode is off"):
         asyncio.run(run("gemini-live:gemini-live-1"))
+
+
+@pytest.mark.parametrize("checker", ["", "structured:claude-cli:haiku"])
+def test_live_checker_feeds_check_and_the_ax_chooser_but_not_the_gate(monkeypatch, checker):
+    import freefall.server.session as session_mod
+
+    built = []
+
+    def fake_get_decider(spec, cfg):
+        d = SimpleNamespace(spec=spec)
+        built.append(d)
+        return d
+
+    monkeypatch.setattr(session_mod, "get_decider", fake_get_decider)
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.live_checker = checker
+        await s.live_start()
+        try:
+            live_decider = s.live.decider
+            assert s.live.resolver.chooser is live_decider
+            assert live_decider.spec == (checker or "local")
+            assert [d.spec for d in built] == (["local", checker] if checker else ["local"])
+            assert s.live.decider is built[-1]
+        finally:
+            await s.close()
+
+    asyncio.run(run())

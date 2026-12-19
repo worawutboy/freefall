@@ -623,3 +623,77 @@ def test_live_jsonl(tmp_path, monkeypatch, on):
     assert by["said"]["text"] == "เสร็จแล้ว" and by["turn_end"]["output_tokens"] == 3
     assert "fake" not in path.read_text(encoding="utf-8")  # image bytes never logged
     assert oct(path.stat().st_mode & 0o777) == "0o600" and oct(out.stat().st_mode & 0o777) == "0o700"
+
+
+FIND = 'CALL {"name": "find", "args": {"target": "Send"}}\n'
+
+
+def _turns(tmp_path, first, second=""):
+    """One utterance, then the turn that carries the results of its calls; answer every call."""
+
+    async def run():
+        async with rig(tmp_path, [{"parts": [first]}, {"parts": [second]}]) as (b, asr, log):
+            asr.say("final", 1, "หนึ่ง")
+            evs = []
+            while True:  # turn_complete only comes from a turn that made no calls
+                got = await take(b, lambda e: e.kind in ("tool_call", "turn_complete"))
+                evs += got
+                if got[-1].kind == "turn_complete":
+                    return evs
+                await b.send_tool_result(got[-1].call_id, got[-1].name, {"ok": True})
+
+    return asyncio.run(run())
+
+
+def test_a_call_repeated_in_one_turn_runs_once(tmp_path):
+    evs = _turns(tmp_path, "ค้นหา\n" + FIND + FIND)
+    assert len(_calls(evs)) == 1
+
+
+def test_the_same_call_in_the_next_turn_runs_again(tmp_path):
+    evs = _turns(tmp_path, FIND, FIND)
+    assert [c for c in _calls(evs)] == [("find", {"target": "Send"})] * 2
+
+
+def test_a_call_inside_a_code_fence_runs_once_and_the_fence_is_not_spoken(tmp_path):
+    evs = _turns(tmp_path, "```\n" + FIND + "```\n" + FIND + "```json\n```")
+    assert len(_calls(evs)) == 1
+    assert not any("```" in t for t in _shown(evs))
+
+
+def test_the_prompts_forbid_fenced_and_repeated_calls_and_name_exact_text_targets():
+    from freefall.live.agent import LIVE_PROMPT
+    from freefall.live.claude_cli import REPLY_PROTOCOL
+
+    assert "never put them\ninside ``` code fences" in REPLY_PROTOCOL
+    assert "Never repeat a call in the same reply" in REPLY_PROTOCOL
+    assert "exact text or label you see on the element" in LIVE_PROMPT
+
+
+def test_live_cli_gets_an_explicit_effort(tmp_path):
+    def argv(**kw):
+        _argv_of_claude(tmp_path, **kw)
+        return json.loads((tmp_path / "argv.json").read_text())
+
+    a = argv()
+    assert a[a.index("--effort") + 1] == "high"
+    (tmp_path / "argv.json").unlink()
+    a = argv(effort="max")
+    assert a[a.index("--effort") + 1] == "max"
+
+
+def test_live_effort_config_is_validated_and_reaches_the_backend(tmp_path, monkeypatch):
+    import freefall.config as config
+    from freefall.config import ConfigError, load_config
+
+    monkeypatch.setattr(config, "CONFIG_PATHS", [])
+    monkeypatch.delenv("FREEFALL_LIVE_EFFORT", raising=False)
+    assert load_config(overrides={}).live_effort == "high"
+    f = tmp_path / "c.toml"
+    f.write_text('live_effort = "XHigh"\n', encoding="utf-8")
+    cfg = load_config(f)
+    assert cfg.live_effort == "xhigh"
+    assert make_backend("claude-cli:", cfg).effort == "xhigh"
+    f.write_text('live_effort = "ultra"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="live_effort"):
+        load_config(f)
