@@ -43,7 +43,7 @@ Tools:
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
-  To open or switch to an app or a folder, write open "Name" (open "Safari", open "Downloads"). Never use Spotlight, Launchpad or the Dock for that: system-wide shortcuts do not work here.
+  To open or switch to an app or a folder, write open "Name" (open "Safari", open "Downloads"): fastest, and it works in every mode. Spotlight, Launchpad, the Dock and other system-wide shortcuts work only in Drive mode (the real mouse and keyboard).
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
